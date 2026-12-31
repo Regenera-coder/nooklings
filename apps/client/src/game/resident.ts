@@ -1,6 +1,7 @@
 import * as Phaser from 'phaser';
 import { adjacentFreeCells, findPath, isFree, type Cell, type Content, type Placement, type ResidentDef, type RoomDef } from '@nooklings/core';
 import { charKey, footX, type Pose } from '../assets';
+import { gentleMotion } from '../ui/prefs';
 import { drawResident, furnitureDepth, seatPoint } from './art';
 import { footPoint, type RoomLayout } from './layout';
 
@@ -14,17 +15,31 @@ export interface World {
   claims: Map<string, string>;
   /** Where every resident currently stands. */
   residentCells: () => Array<{ id: string; cell: Cell }>;
+  /** The other residents in this room, for a chat. */
+  others: (id: string) => Resident[];
+  /** Night in the room: everyone is sleepier. */
+  night: boolean;
+  /** A friend says something (a sound; the words are up to the player). */
+  speak: (id: string, feeling: 'happy' | 'chat' | 'sleepy') => void;
 }
 
-export type ResidentStatus = 'Idle' | 'Walking' | 'Sleeping' | 'Sitting';
+export type ResidentStatus = 'Idle' | 'Walking' | 'Sleeping' | 'Sitting' | 'Chatting';
 
 type Mode =
   | { kind: 'idle'; until: number }
-  | { kind: 'walk'; path: Cell[]; seg: number; restOn?: string }
+  | { kind: 'walk'; path: Cell[]; seg: number; restOn?: string; meet?: string; admire?: string }
+  /** Two friends side by side, taking turns. Both are in this mode with each other's id. */
+  | { kind: 'chat'; with: string; until: number; turnAt: number; mine: boolean }
   | { kind: 'hop'; from: { x: number; y: number }; uid: string; t: number; dir: 'on' | 'off'; to?: Cell }
   | { kind: 'rest'; uid: string; until: number; type: 'sleep' | 'sit' };
 
 const HOP_SECONDS = 0.35;
+/** How often a friend with nothing to do goes to see someone, or to look at decor they love. */
+const CHAT_CHANCE = 0.2;
+const ADMIRE_CHANCE = 0.16;
+const CHAT_WORDS = ['♥', '♪', '…', '!', '✦'];
+/** A squash and stretch when tapped. */
+const BOUNCE_MS = 520;
 
 function weightedPick<T extends string>(weights: Record<T, number>): T {
   const entries = Object.entries(weights) as Array<[T, number]>;
@@ -63,7 +78,11 @@ export class Resident {
   private pose: 'stand' | 'sleep' | 'sit' = 'stand';
   private facing = 1;
   private bobT = Math.random() * 10;
+  private readonly breathe = Math.random() * 6;
   private emoteUntil = 0;
+  private bounceAt = -1e9;
+  /** Waiting for a friend who is walking over: don't wander off before this. */
+  private expectingUntil = 0;
   private zTimer = 0;
   private size = 40;
   private claimKeys: string[] = [];
@@ -72,7 +91,6 @@ export class Resident {
     private readonly scene: Phaser.Scene,
     readonly def: ResidentDef,
     start: Cell,
-    private readonly reducedMotion: boolean,
   ) {
     this.cell = { ...start };
     this.pos = { c: start.col, r: start.row };
@@ -84,7 +102,17 @@ export class Resident {
     this.mode = { kind: 'idle', until: 0 };
   }
 
+  private get reducedMotion(): boolean {
+    return gentleMotion();
+  }
+
+  /** Free to be visited by a friend. */
+  get free(): boolean {
+    return this.mode.kind === 'idle';
+  }
+
   get status(): ResidentStatus {
+    if (this.mode.kind === 'chat') return 'Chatting';
     if (this.mode.kind === 'rest') return this.mode.type === 'sleep' ? 'Sleeping' : 'Sitting';
     if (this.mode.kind === 'walk' || this.mode.kind === 'hop') return 'Walking';
     return 'Idle';
@@ -126,6 +154,8 @@ export class Resident {
 
   /** Walk in through the doorway to a free spot (used when a new resident joins). */
   enterFrom(door: Cell, world: World, now: number): void {
+    this.releaseClaims(world);
+    this.setPose('stand');
     this.cell = { ...door };
     this.pos = { c: door.col, r: door.row };
     const target = { col: Math.min(world.room.cols - 2, Math.max(1, door.col - 3)), row: Math.min(world.room.rows - 1, door.row + 2) };
@@ -140,6 +170,28 @@ export class Resident {
     }
     this.mode = best ? { kind: 'walk', path: best, seg: 0 } : { kind: 'idle', until: now + 500 };
     this.react('!', now);
+  }
+
+  /** Tapped by the player: a happy little bounce. Walkers stop for a moment; sleepers stay asleep. */
+  poke(now: number): void {
+    this.bounceAt = now;
+    if (this.pose === 'sleep') return;
+    this.happyUntil = Math.max(this.happyUntil, now + 1100);
+    if (this.mode.kind === 'walk') {
+      this.pos = { c: this.cell.col, r: this.cell.row };
+      this.mode = { kind: 'idle', until: now + 1600 };
+    } else if (this.mode.kind === 'idle') this.mode = { kind: 'idle', until: Math.max(this.mode.until, now + 1600) };
+  }
+
+  /** A friend is on the way over: stay put until they arrive. */
+  expect(until: number): void {
+    this.expectingUntil = until;
+    if (this.mode.kind === 'idle') this.mode = { kind: 'idle', until: Math.max(this.mode.until, until) };
+  }
+
+  startChat(withId: string, now: number, until: number, first: boolean): void {
+    this.expectingUntil = 0;
+    this.mode = { kind: 'chat', with: withId, until, turnAt: now + (first ? 150 : 1100), mine: first };
   }
 
   react(symbol: string, now: number): void {
@@ -226,6 +278,22 @@ export class Resident {
         }
         break;
       }
+      case 'chat': {
+        const partner = world.others(this.def.id).find((r) => r.def.id === (this.mode as { with: string }).with);
+        if (!partner || partner.mode.kind !== 'chat' || partner.mode.with !== this.def.id || now >= this.mode.until) {
+          this.mode = { kind: 'idle', until: now + randBetween(700, 2200) };
+          this.react('♥', now);
+          break;
+        }
+        if (now >= this.mode.turnAt) {
+          this.mode.turnAt = now + 1900;
+          this.emote.setText(CHAT_WORDS[Math.floor(Math.random() * CHAT_WORDS.length)]!).setVisible(true).setAlpha(1);
+          this.emoteUntil = now + 950;
+          this.bounceAt = now;
+          world.speak(this.def.id, 'chat');
+        }
+        break;
+      }
       case 'rest': {
         if (this.mode.type === 'sleep' && !this.reducedMotion && this.container.visible) {
           this.zTimer += dtMs;
@@ -300,11 +368,12 @@ export class Resident {
    * so accessories stay on their side. Sleeping faces the bed's pillow end.
    */
   private updateSprite(walking: boolean, _dt: number, now: number): void {
-    const idleKey = charKey(this.def.id, 'idle', false);
+    const idleKey = charKey(this.def.id, 'idle', this.decorated, this.costume);
     if (!idleKey || !this.scene.textures.exists(idleKey)) {
+      // Still downloading: wait out of sight. The drawn stand-in is only for a friend who has no art at all.
       this.sprite.setVisible(false);
-      this.body.setVisible(true);
-      this.body.setRotation(walking && !this.reducedMotion ? Math.sin(this.bobT) * 0.09 : 0);
+      this.body.setVisible(!idleKey);
+      if (!idleKey) this.body.setRotation(walking && !this.reducedMotion ? Math.sin(this.bobT) * 0.09 : 0);
       return;
     }
     let pose: Pose = 'idle';
@@ -312,7 +381,8 @@ export class Resident {
     else if (this.pose === 'sit') pose = 'sit';
     else if (now < this.happyUntil) pose = 'happy';
     else if (walking) pose = 'walk';
-    const key = charKey(this.def.id, pose, this.decorated, this.costume) ?? idleKey;
+    const wanted = charKey(this.def.id, pose, this.decorated, this.costume) ?? idleKey;
+    const key = this.scene.textures.exists(wanted) ? wanted : idleKey;
     if (key !== this.shownKey && this.scene.textures.exists(key)) {
       this.sprite.setTexture(key);
       this.shownKey = key;
@@ -326,6 +396,19 @@ export class Resident {
     let sx = 1;
     let sy = 1;
     let tilt = 0;
+    if (!walking && !this.reducedMotion) {
+      // Slow breathing while still, deeper asleep.
+      const t = now / 1000 + this.breathe;
+      sy = 1 + Math.sin(t * (pose === 'sleep' ? 1.5 : 2.3)) * (pose === 'sleep' ? 0.02 : 0.012);
+      sx = 1 - (sy - 1) * 0.5;
+      const since = now - this.bounceAt;
+      if (since >= 0 && since < BOUNCE_MS) {
+        const k = since / BOUNCE_MS;
+        const spring = Math.sin(k * Math.PI * 3) * (1 - k) ** 2 * 0.22;
+        sy *= 1 - spring;
+        sx *= 1 + spring * 0.8;
+      }
+    }
     if (walking && pose === 'walk' && !this.reducedMotion) {
       // Two-frame step: lifted-leg walk pose while in the air, feet-down idle pose on each footfall,
       // with a side-to-side waddle and a little squash as each foot lands.
@@ -377,12 +460,61 @@ export class Resident {
 
   private chooseNext(world: World, now: number): void {
     this.releaseClaims(world);
-    const choice = weightedPick(this.def.behaviour);
+    if (now < this.expectingUntil) {
+      this.mode = { kind: 'idle', until: this.expectingUntil };
+      return;
+    }
+    const roll = Math.random();
+    if (roll < CHAT_CHANCE && this.tryVisit(world, now)) return;
+    if (roll >= CHAT_CHANCE && roll < CHAT_CHANCE + ADMIRE_CHANCE && this.tryAdmire(world)) return;
+    const choice = weightedPick(world.night ? { ...this.def.behaviour, rest: this.def.behaviour.rest * 2.5 } : this.def.behaviour);
     if (choice === 'rest' && this.tryRest(world, now)) return;
     if (choice === 'wander' || choice === 'rest') {
       if (this.tryWander(world)) return;
     }
     this.mode = { kind: 'idle', until: now + randBetween(1800, 3800) };
+  }
+
+  /** Walk over to a friend who is standing about, for a chat. */
+  private tryVisit(world: World, now: number): boolean {
+    const near = world.others(this.def.id).filter((r) => r.free && now >= r.expectingUntil && !r.emote.visible);
+    if (!near.length) return false;
+    const friend = near[Math.floor(Math.random() * near.length)]!;
+    const spots = [-1, 1].map((d) => ({ col: friend.cell.col + d, row: friend.cell.row })).filter((c) => isFree(world.blocked, c) && !this.takenByOther(world, `cell:${c.col},${c.row}`));
+    let best: { path: Cell[]; to: Cell } | null = null;
+    for (const to of spots) {
+      if (world.residentCells().some((x) => x.id !== this.def.id && x.cell.col === to.col && x.cell.row === to.row)) continue;
+      const path = findPath(world.blocked, this.cell, to);
+      if (path && (!best || path.length < best.path.length)) best = { path, to };
+    }
+    if (!best || best.path.length > 9) return false;
+    this.claim(world, `cell:${best.to.col},${best.to.row}`);
+    friend.expect(now + 1500 + (best.path.length / this.def.speed) * 1000);
+    this.mode = { kind: 'walk', path: best.path, seg: 0, meet: friend.def.id };
+    return true;
+  }
+
+  /** Go and look at a piece of decor with one of this friend's favourite moods. */
+  private tryAdmire(world: World): boolean {
+    const loved = world.placements.filter((p) => {
+      const def = world.content.furniture[p.defId];
+      return !!def && def.layer !== 'rug' && !def.rest && this.def.favouriteTags.some((t) => (def.tags[t] ?? 0) > 0) && !this.takenByOther(world, `see:${p.uid}`);
+    });
+    while (loved.length) {
+      const p = loved.splice(Math.floor(Math.random() * loved.length), 1)[0]!;
+      const def = world.content.furniture[p.defId]!;
+      const cells = def.layer === 'floor' ? adjacentFreeCells(world.blocked, def, p.col, p.row) : [{ col: p.col, row: def.layer === 'wall' ? 0 : p.row }].filter((c) => isFree(world.blocked, c));
+      const taken = new Set(world.residentCells().filter((x) => x.id !== this.def.id).map((x) => `${x.cell.col},${x.cell.row}`));
+      // In front of it if possible, so neither hides the other.
+      const to = cells.filter((c) => !taken.has(`${c.col},${c.row}`) && !this.takenByOther(world, `cell:${c.col},${c.row}`)).sort((a, b) => b.row - a.row)[0];
+      const path = to ? findPath(world.blocked, this.cell, to) : null;
+      if (!to || !path) continue;
+      this.claim(world, `see:${p.uid}`);
+      this.claim(world, `cell:${to.col},${to.row}`);
+      this.mode = { kind: 'walk', path, seg: 0, admire: p.uid };
+      return true;
+    }
+    return false;
   }
 
   private tryWander(world: World): boolean {
@@ -436,6 +568,21 @@ export class Resident {
     if (restOn && world.placements.some((p) => p.uid === restOn)) {
       const from = footPoint(world.layout, this.cell.col, this.cell.row);
       this.mode = { kind: 'hop', from, uid: restOn, t: 0, dir: 'on' };
+      return;
+    }
+    if (this.mode.meet) {
+      const friend = world.others(this.def.id).find((r) => r.def.id === (this.mode as { meet?: string }).meet);
+      if (friend?.free && Math.abs(friend.cell.col - this.cell.col) + Math.abs(friend.cell.row - this.cell.row) === 1) {
+        const until = now + randBetween(5200, 8000);
+        friend.startChat(this.def.id, now, until, false);
+        this.startChat(friend.def.id, now, until, true);
+        return;
+      }
+    }
+    if (this.mode.admire && world.placements.some((p) => p.uid === (this.mode as { admire?: string }).admire)) {
+      this.mode = { kind: 'idle', until: now + randBetween(2200, 3600) };
+      this.react('♥', now);
+      this.happyUntil = now + 1600;
       return;
     }
     this.mode = { kind: 'idle', until: now + randBetween(1200, 3200) };

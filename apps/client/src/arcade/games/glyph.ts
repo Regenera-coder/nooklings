@@ -100,7 +100,7 @@ export const glyph: GameFactory = (ctx) => {
       ctx.say('Use the key: which symbol goes with this one?');
     } else {
       for (const s of p.row) rowEl.append(tile(s));
-      ctx.say('Which symbol comes next in the pattern?');
+      ctx.say('Which symbol is missing from the pattern?');
     }
     options.replaceChildren();
     for (const s of p.options) {

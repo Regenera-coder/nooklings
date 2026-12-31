@@ -14,7 +14,7 @@ import {
 import { artUrl, costumeArtName } from '../assets';
 import { portraitUrl } from '../portraits';
 import type { CommandInput } from '../store';
-import { art, button, el, priceChips, uiIcon } from './dom';
+import { art, button, el, moodChips, priceChips, uiIcon } from './dom';
 import { prefs, setPrefs } from './prefs';
 
 export type ShopTab = 'furniture' | 'gardening' | 'costumes';
@@ -58,12 +58,16 @@ export class ShopView {
   resident = '';
   /** Item to scroll to and highlight once (from a task's Get button). */
   private highlight = '';
+  /** Moods the player is looking for (from an invitation, or a friend who needs them): matching items come first. */
+  private moods: string[] = [];
 
   constructor(private readonly host: ShopHost) {}
 
   /** Open on a tab, optionally preselecting a resident (Costumes) or an item (Furniture). */
-  open(tab: ShopTab, opts: { resident?: string; furnitureId?: string } = {}): void {
+  open(tab: ShopTab, opts: { resident?: string; furnitureId?: string; moods?: string[] } = {}): void {
     this.setTab(tab);
+    this.moods = opts.moods ?? [];
+    if (this.moods.length) this.filter = 'all';
     if (opts.resident) this.resident = opts.resident;
     if (opts.furnitureId) {
       this.highlight = opts.furnitureId;
@@ -125,12 +129,18 @@ export class ShopView {
     page.append(chips);
     if (!crafting) page.append(el('p', 'muted shop-note', `The Shop's furniture opens at Home Level ${craftAt}. Finish tasks to earn Home Hearts.`));
 
+    const fit = (id: string) => this.moods.reduce((n, m) => n + (content.furniture[id]?.tags[m] ?? 0), 0);
+    if (this.moods.length) {
+      const note = el('p', 'muted shop-note mood-note');
+      note.append(document.createTextNode(`${this.moods.join(' and ')} decor first.`), button('Show everything', 'btn small light', () => { this.moods = []; this.host.render(); }));
+      page.append(note);
+    }
     const recipes = Object.values(content.recipes)
       .filter((r) => {
         const def = content.furniture[r.furnitureId];
         return !!def && (this.filter === 'all' || def.layer === this.filter);
       })
-      .sort((a, b) => a.requiresLevel - b.requiresLevel);
+      .sort((a, b) => fit(b.furnitureId) - fit(a.furnitureId) || a.requiresLevel - b.requiresLevel);
     const shown = recipes.filter((r) => r.requiresLevel <= level + PEEK_LEVELS);
     const later = recipes.length - shown.length;
 
@@ -143,7 +153,7 @@ export class ShopView {
       card.dataset.item = def.id;
       if (own.total) card.append(el('span', 'owned-badge', `✓ Owned ×${own.total}`));
       const pic = art(`furn_${def.id}`, 'shop-art', def.name) ?? el('div', 'shop-art ph', def.name);
-      card.append(pic, el('b', 'shop-name', def.name));
+      card.append(pic, el('b', 'shop-name', def.name), moodChips(def.tags, this.moods));
       if (locked) {
         card.append((() => { const l = el('span', 'lock-chip'); l.append(uiIcon('icon_lock', '🔒'), document.createTextNode(` Home Level ${Math.max(r.requiresLevel, craftAt)}`)); return l; })());
       } else {

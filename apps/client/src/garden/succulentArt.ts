@@ -204,7 +204,11 @@ async function prepare(def: SucculentDef): Promise<Prepared | null> {
 function prepared$(def: SucculentDef): Promise<Prepared | null> {
   let p = prepared.get(def.id);
   if (!p) {
-    p = prepare(def).catch(() => null);
+    p = prepare(def).catch(() => null).then((made) => {
+      // Its picture did not arrive: forget this attempt, so the next look tries again.
+      if (!made) prepared.delete(def.id);
+      return made;
+    });
     prepared.set(def.id, p);
   }
   return p;
@@ -291,9 +295,10 @@ export function succulentImage(
   const hit = rendered.get(key);
   if (hit) return hit;
   void prepared$(def).then((p) => {
-    if (!p || rendered.has(key)) return;
+    if (!p) return;
     const t = step / STEPS;
-    rendered.set(key, paint(p, bodyColour(palette.seedling, tint.mature, t), hexToRgb(tint.blush), blushAt(t, sun), pattern, patternAt(t)));
+    // Someone else may have asked for the same picture a moment earlier: it is ready for this caller too.
+    if (!rendered.has(key)) rendered.set(key, paint(p, bodyColour(palette.seedling, tint.mature, t), hexToRgb(tint.blush), blushAt(t, sun), pattern, patternAt(t)));
     onReady();
   });
   return null;
@@ -327,6 +332,8 @@ export function succulentImageAsync(
       done = true;
       resolve(first);
     }
+    // Its picture did not arrive: say so at once, so the caller can try again.
+    void prepared$(def).then((p) => { if (!p && !done) { done = true; resolve(null); } });
     // No art: give up after a moment instead of waiting forever.
     window.setTimeout(() => { if (!done) { done = true; resolve(null); } }, 8000);
   });

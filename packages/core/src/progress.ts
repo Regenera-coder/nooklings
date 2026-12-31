@@ -228,6 +228,21 @@ export function conditionMet(state: GameState, content: Content, c: TaskConditio
   }
 }
 
+/** How far along a counting task is ("3 of 8"), or null for tasks that are simply done or not. */
+export function taskProgress(state: GameState, content: Content, c: TaskCondition): { have: number; need: number } | null {
+  const of = (have: number, need: number) => ({ have: Math.min(have, need), need });
+  switch (c.kind) {
+    case 'gathered': return of(state.gatherCount, c.count);
+    case 'room_items': return of(state.rooms[c.roomId]?.placements.length ?? 0, c.count);
+    case 'expeditions_done': return of(Object.values(state.expeditionsDone).reduce((a, b) => a + b, 0), c.count);
+    case 'residents_owned': return of(Object.keys(state.residents).length, c.count);
+    case 'costumes_owned': return of(state.costumesOwned.length, c.count);
+    case 'baked': return of(state.bakesDone, c.count);
+    case 'parcels_opened': return of(state.parcelsOpened, c.count);
+    default: return null;
+  }
+}
+
 export type TaskState = 'claimed' | 'claimable' | 'active' | 'locked';
 
 /** Tasks unlock one at a time: each needs the previous one claimed. */
@@ -258,10 +273,14 @@ function parcelFriends(state: GameState, content: Content, pool: ParcelPoolDef) 
   return Object.values(content.residents).filter((r) => r.series === pool.series && r.joinLevel <= level);
 }
 
-/** Is the next Friend Parcel from this pool the guaranteed one? */
+/**
+ * Is the next Friend Parcel from this pool the guaranteed one? It stays guaranteed until that friend has come home:
+ * a Furniture Parcel opened first must not use the promise up (Mischi can only come from a parcel, and later friends
+ * and tasks need Mischi).
+ */
 export function parcelGuaranteed(state: GameState, content: Content, poolId: string): boolean {
   const pool = content.parcels[poolId];
-  return !!pool?.guaranteedFirst && (state.parcelsByPool[pool.id] ?? 0) === 0 && !(pool.guaranteedFirst in state.residents);
+  return !!pool?.guaranteedFirst && !(pool.guaranteedFirst in state.residents);
 }
 
 /** Could a Friend Parcel from this pool bring someone new right now? (If not, it would only hold duplicates.) */
@@ -757,6 +776,51 @@ export function nextStudyLevel(state: GameState, content: Content, studyId: stri
   return next ? { level: done + 1, cost: next.cost, ms: next.ms } : null;
 }
 
+// ---------- a clock that was wrong ----------
+
+/** Small differences between clocks are normal; only times further ahead than this are put right. */
+const CLOCK_SLACK_MS = 5 * 60_000;
+
+/**
+ * If the phone's clock was ahead and has been corrected, everything started meanwhile lies in the future and would stay
+ * busy for as long as the clock was wrong. Pull those times back to now; nothing is lost and nothing finishes early.
+ * Returns the same state when there is nothing to put right.
+ */
+export function settleClock(state: GameState, content: Content, now: number): GameState {
+  const late = now + CLOCK_SLACK_MS;
+  const begun = <T extends { startAt: number; endAt: number }>(x: T): T => (x.startAt > late ? { ...x, startAt: now, endAt: now + Math.max(0, x.endAt - x.startAt) } : x);
+  let changed = false;
+  const keep = <T>(before: T, after: T): T => {
+    if (before !== after) changed = true;
+    return after;
+  };
+
+  const expeditions = state.expeditions.map((t) => keep(t, begun(t)));
+  const baking = state.baking ? keep(state.baking, begun(state.baking)) : null;
+  const active = state.research.active ? keep(state.research.active, begun(state.research.active)) : null;
+
+  const residents: GameState['residents'] = {};
+  for (const [id, r] of Object.entries(state.residents)) residents[id] = r.lastPlayAt > late ? keep(r, { ...r, lastPlayAt: now }) : r;
+
+  const gatherReadyAt: Record<string, number> = {};
+  for (const [id, at] of Object.entries(state.gatherReadyAt)) {
+    const wait = content.gatherSpots[id]?.cooldownMs ?? 0;
+    gatherReadyAt[id] = at > late + wait ? keep(at, now + wait) : at;
+  }
+
+  const podMs = content.garden?.podMs ?? 0;
+  const pots = state.garden.pots.map((p) => {
+    if (!p) return p;
+    const plantedAt = p.plantedAt > late ? now : p.plantedAt;
+    const offsetTakenAt = p.offsetTakenAt !== null && p.offsetTakenAt > late ? now : p.offsetTakenAt;
+    const pod = p.pod && p.pod.readyAt > late + podMs ? { ...p.pod, readyAt: now + podMs } : p.pod;
+    return plantedAt === p.plantedAt && offsetTakenAt === p.offsetTakenAt && pod === p.pod ? p : keep(p, { ...p, plantedAt, offsetTakenAt, pod });
+  });
+
+  if (!changed) return state;
+  return { ...state, expeditions, baking, residents, gatherReadyAt, research: { ...state.research, active }, garden: { ...state.garden, pots } };
+}
+
 // ---------- daily gift and Arcade Buttons ----------
 
 /** Buttons the daily gift gives at this Home Level. */
@@ -794,9 +858,10 @@ export function readySummary(state: GameState, content: Content, now: number): R
   const add = (kind: ReadyKind, count: number) => {
     if (count > 0) out.push({ kind, count });
   };
+  // Trips before gifts: a friend welcomed home first is there to leave a gift too.
+  add('trip', state.expeditions.filter((t) => t.endAt <= now).length);
   add('happy', happyGiftReady(state, content, now) ? happyFriends(state, content).length : 0);
   add('gather', Object.keys(content.gatherSpots).filter((id) => spotUnlocked(state, content, id) && gatherReadyIn(state, content, id, now) === 0).length);
-  add('trip', state.expeditions.filter((t) => t.endAt <= now).length);
   if (content.garden && gardenOpen(state, content)) {
     const speed = researchSpeed(state, content);
     add('garden', state.garden.pots.filter((p) => {

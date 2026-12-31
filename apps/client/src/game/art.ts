@@ -1,5 +1,6 @@
 import * as Phaser from 'phaser';
 import type { FurnitureDef, Placement, ResidentDef } from '@nooklings/core';
+import { artSize } from '../assets';
 import type { RoomLayout } from './layout';
 
 /**
@@ -49,8 +50,8 @@ export function furnitureImageSize(def: FurnitureDef, l: RoomLayout, texW: numbe
 /** Height of the seat/top surface above the floor, for residents who sit or sleep on it. */
 export function seatHeight(scene: Phaser.Scene, def: FurnitureDef, l: RoomLayout): number {
   const key = `furn_${def.id}`;
-  if (scene.textures.exists(key)) {
-    const src = scene.textures.get(key).getSourceImage() as { width: number; height: number };
+  const src = scene.textures.exists(key) ? (scene.textures.get(key).getSourceImage() as { width: number; height: number }) : artSize(key);
+  if (src) {
     const { h } = furnitureImageSize(def, l, src.width, src.height);
     return h * (SEAT_FRACTION[def.id] ?? 0.4) - l.ch * FLOOR_SINK;
   }
@@ -82,6 +83,9 @@ export function drawFurniture(
 ): DrawnItem {
   const imageKey = `furn_${def.id}`;
   if (scene.textures.exists(imageKey)) return drawFurnitureImage(scene, def, p, l, imageKey);
+  // Its picture is still on the way: keep its place empty rather than show a stand-in.
+  const coming = artSize(imageKey) ?? (def.succulent ? { width: 200, height: 260 } : null);
+  if (coming) return drawFurnitureImage(scene, def, p, l, imageKey, coming);
   const g = scene.add.graphics();
   const c = scene.add.container(0, 0, [g]);
   const { cw, ch } = l;
@@ -284,10 +288,11 @@ function drawFurnitureImage(
   p: Pick<Placement, 'col' | 'row' | 'flipped'>,
   l: RoomLayout,
   key: string,
+  coming?: { width: number; height: number },
 ): DrawnItem {
-  const img = scene.add.image(0, 0, key);
+  const img = scene.add.image(0, 0, coming ? '__WHITE' : key).setVisible(!coming);
   const c = scene.add.container(0, 0, [img]);
-  const { w, h } = furnitureImageSize(def, l, img.width, img.height);
+  const { w, h } = furnitureImageSize(def, l, coming?.width ?? img.width, coming?.height ?? img.height);
   img.setDisplaySize(w, h).setFlipX(p.flipped);
   const cx = l.ox + (p.col + def.w / 2) * l.cw;
   if (def.layer === 'wall') {

@@ -86,6 +86,8 @@ export type Command =
   | { id: string; type: 'start_expedition'; routeId: string; residentId: string; at: number }
   | { id: string; type: 'collect_expedition'; at: number }
   | { id: string; type: 'move_resident'; residentId: string; roomId: string }
+  /** Two friends trade rooms: the only way to move once every room is full. */
+  | { id: string; type: 'swap_residents'; residentId: string; withId: string }
   | { id: string; type: 'buy_costume'; costumeId: string }
   | { id: string; type: 'wear_costume'; residentId: string; costumeId: string | null }
   | { id: string; type: 'play_arcade'; gameId: ArcadeGameId; score: number; at: number }
@@ -544,6 +546,17 @@ function run(state: GameState, cmd: Command, content: Content): { ok: true; stat
       if (residentsInRoom(state, cmd.roomId).length >= content.rules.maxResidentsPerRoom) return fail('room_full');
       d.state = { ...state, residents: { ...state.residents, [cmd.residentId]: { ...owned, room: cmd.roomId } } };
       d.events.push({ type: 'resident_moved', residentId: cmd.residentId, roomId: cmd.roomId });
+      return done();
+    }
+
+    case 'swap_residents': {
+      const a = state.residents[cmd.residentId];
+      const b = state.residents[cmd.withId];
+      if (!content.residents[cmd.residentId] || !content.residents[cmd.withId]) return fail('unknown_resident');
+      if (!a || !b) return fail('not_owned');
+      if (a.room === b.room) return fail('already_done');
+      d.state = { ...state, residents: { ...state.residents, [cmd.residentId]: { ...a, room: b.room }, [cmd.withId]: { ...b, room: a.room } } };
+      d.events.push({ type: 'resident_moved', residentId: cmd.withId, roomId: a.room }, { type: 'resident_moved', residentId: cmd.residentId, roomId: b.room });
       return done();
     }
 

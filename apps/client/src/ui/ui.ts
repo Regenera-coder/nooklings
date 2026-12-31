@@ -16,6 +16,7 @@ import {
   playReadyAt,
   playsLeftToday,
   poolCanOpen,
+  taskProgress,
   taskStates,
   bakeRecipes,
   bakeYield,
@@ -62,13 +63,16 @@ import {
   type TaskDef,
 } from '@nooklings/core';
 import { Arcade } from '../arcade/arcade';
-import { artUrl } from '../assets';
+import { artUrl, charKey } from '../assets';
 import { succulentArtUrl, succulentImage } from '../garden/succulentArt';
 import { reasonText, type PendingEdit, type RoomScene, type Selection } from '../game/RoomScene';
 import { portraitUrl, setPortrait } from '../portraits';
-import { bondHearts, button, cardArt, clock, costChips, CURRENCY, el, icon, iconButton, seconds, tagChips, uiIcon } from './dom';
-import { prefs, setPrefs } from './prefs';
+import { bondHearts, button, cardArt, clock, costChips, CURRENCY, el, icon, iconButton, moodChips, priceChips, seconds, tagChips, uiIcon } from './dom';
+import { refreshInPlace } from './live';
+import { gentleMotion, prefs, setPrefs } from './prefs';
 import { ShopView } from './shop';
+import { sound } from '../sound/sound';
+import type { Effect } from '../sound/effects';
 import type { CommandInput } from '../store';
 
 type Tab = 'home' | 'nookbook' | 'explore' | 'tasks' | 'shop' | 'research';
@@ -99,7 +103,7 @@ type ExploreView = 'arcade' | 'outdoors' | 'garden' | 'kitchen' | 'parcels';
 type TasksView = 'tasks' | 'invitations';
 
 const UNLOCK_NAMES: Record<string, string> = {
-  crafting: 'Crafting', parcels: 'Mystery Parcels', sunroom: 'The Sunroom', gardening: 'Gardening',
+  crafting: 'Crafting', parcels: 'Mystery Parcels', sunroom: 'The Sunroom', gardening: 'The Cotton Patch',
   yard_expansion: 'Bigger yard', rain_decor: 'Rainy-day decor', expeditions: 'Expeditions',
   tranquil_decor: 'Tranquil decor', heirloom: 'Heirloom restoring', exterior: 'Wishing Lantern',
   kitchen: 'The Kitchen', baking: 'Baking', teatime_parcels: 'Teatime Parcels', tea_service: 'Tea service', berry_patch: 'Berry Patch',
@@ -113,6 +117,18 @@ const GROUPS: Array<{ label: string; layer: 'floor' | 'rug' | 'wall' | 'ceiling'
   { label: 'Wall', layer: 'wall' },
   { label: 'Hanging', layer: 'ceiling' },
 ];
+
+/** The sound for each thing that can happen, and how special it is (the highest wins when several happen at once). */
+const EVENT_SOUND: Partial<Record<GameEvent['type'], [Effect, number]>> = {
+  series_claimed: ['level', 9], series_milestone: ['gift', 8], room_bought: ['bond', 8],
+  form_upgraded: ['reveal', 7], costume_bought: ['ribbon', 7], discovered: ['reveal', 7], task_claimed: ['gift', 6], garden_goal_claimed: ['gift', 6],
+  daily_gift: ['gift', 6], happy_gifts: ['gift', 6], expedition_done: ['door', 6], baking_done: ['gift', 5], research_finished: ['bond', 6],
+  placed: ['place', 5], moved: ['place', 5], stored: ['store', 5], flipped: ['flip', 4],
+  played: ['heart', 4], treat_given: ['heart', 4], succulent_given: ['heart', 4], companion_assigned: ['heart', 3],
+  gathered: ['harvest', 5], succulent_sold: ['coin', 5], crafted: ['coin', 5], seed_bought: ['coin', 4], pot_bought: ['coin', 5], garden_tool_bought: ['coin', 5], thread_traded: ['ribbon', 5],
+  succulent_planted: ['plant', 5], seed_planted: ['plant', 5], pollinated: ['sparkle', 5], pod_collected: ['harvest', 5], offset_taken: ['harvest', 5], succulent_displayed: ['pick', 4],
+  baking_started: ['oven', 5], research_started: ['study', 5], expedition_started: ['travel', 5], resident_moved: ['door', 4], ribbons_earned: ['ribbon', 3],
+};
 
 /** DOM interface around the canvas: left tab rail, top bar, right slide-in panel and full pages. */
 export class GameUI {
@@ -143,7 +159,7 @@ export class GameUI {
   private readonly arcade: Arcade;
   /** Where to return after Hide and Seek. */
   private beforeHide: { tab: Tab; roomId: string } | null = null;
-  private readonly panel = document.getElementById('panel')!;
+  private panel = document.getElementById('panel')!;
   private page = document.getElementById('page')!;
   private readonly reveal = document.getElementById('reveal')!;
   private readonly buildBtn = document.getElementById('build-btn') as HTMLButtonElement;
@@ -170,7 +186,11 @@ export class GameUI {
     document.querySelectorAll<HTMLButtonElement>('#rail .tab').forEach((b) =>
       b.addEventListener('click', () => this.setTab(b.dataset.tab as Tab)),
     );
-    this.buildBtn.addEventListener('click', () => this.setBuild(!this.build));
+    this.buildBtn.addEventListener('click', () => {
+      // Done puts down the piece in hand; if it does not fit there, stay so it can be moved.
+      if (this.build && this.pending && this.getScene()?.finishPending() === false) return;
+      this.setBuild(!this.build);
+    });
     this.researchBtn.addEventListener('click', () => this.setTab(this.tab === 'research' ? 'home' : 'research'));
     document.getElementById('fs-btn')!.addEventListener('click', () => void this.toggleFullscreen());
     // The money in the top bar opens every material the home has.
@@ -218,10 +238,12 @@ export class GameUI {
       leaveRoomAfterHide: () => this.leaveRoomAfterHide(),
       placeNow: (defId) => this.placeNow(defId),
       openResident: (id) => this.openCharacter(id),
-      onClosed: () => this.render(),
+      onClosed: () => { this.restRoom(); this.render(); this.nextParty(); },
       errorText,
     });
     document.body.classList.toggle('reduce-motion', !!prefs().reducedMotion);
+    this.wireSettings();
+    this.wireTapSounds();
     this.applyInterfaceArt();
     this.renderRoomTabs();
     this.watchPickers();
@@ -230,6 +252,7 @@ export class GameUI {
     this.renderTop();
     this.renderBadges();
     this.snapshotPlacements();
+    this.taskReady = taskStates(getState(), content).find((t) => t.status === 'claimable')?.def.id ?? '';
     // Come back to where the player was.
     const saved = prefs();
     if (saved.exploreView && ['arcade', 'outdoors', 'garden', 'kitchen', 'parcels'].includes(saved.exploreView)) this.exploreView = saved.exploreView as ExploreView;
@@ -289,11 +312,20 @@ export class GameUI {
     if (tab !== 'home') {
       if (this.build) this.setBuild(false);
       this.selection = { kind: 'none' };
+      this.getScene()?.clearSelection();
     }
+    if (tab !== 'explore') { this.giftFrom = null; this.pollenFrom = null; }
     if (tab !== 'nookbook') this.detailId = null;
     this.page.scrollTop = 0;
     this.buildBtn.disabled = !isRoomOpen(this.getState(), this.content, this.roomId);
+    this.restRoom();
     this.render();
+  }
+
+  /** The room rests (no drawing, no battery) while another page or an Arcade game covers it. */
+  restRoom(): void {
+    if (!this.arcade.isOpen) this.getScene()?.setShown(this.tab === 'home');
+    this.settings.hidden = true;
   }
 
   setBuild(on: boolean): void {
@@ -302,6 +334,7 @@ export class GameUI {
     const label = this.buildBtn.querySelector('.ha-lbl');
     if (label) label.textContent = on ? 'Done' : 'Build';
     if (!on) this.undo = [];
+    document.body.classList.toggle('building', on);
     this.getScene()?.setBuildMode(on);
     this.render();
   }
@@ -319,6 +352,7 @@ export class GameUI {
     if (this.tab !== 'home') this.setTab('home');
     if (this.build) this.setBuild(false);
     this.getScene()?.switchRoom(roomId);
+    this.getScene()?.clearSelection();
     this.selection = { kind: 'none' };
     this.render();
   }
@@ -359,13 +393,24 @@ export class GameUI {
 
   // ---------- scene and store callbacks ----------
 
+  /** The player tapped a friend who was asking to play. */
+  playWith(id: string): void {
+    this.selection = { kind: 'none' };
+    this.run({ type: 'play', residentId: id, at: Date.now() });
+    this.render();
+  }
+
   onSelection(sel: Selection): void {
     const prev = this.selection;
     this.selection = sel;
+    // The same friend, now walking or sitting: update the words, keep the buttons under the player's finger.
+    if (prev.kind === 'resident' && sel.kind === 'resident' && prev.id === sel.id) {
+      if (prev.status !== sel.status) this.renderLive();
+      return;
+    }
     const same =
       (prev.kind === 'none' && sel.kind === 'none') ||
-      (prev.kind === 'furniture' && sel.kind === 'furniture' && prev.uid === sel.uid) ||
-      (prev.kind === 'resident' && sel.kind === 'resident' && prev.id === sel.id && prev.status === sel.status);
+      (prev.kind === 'furniture' && sel.kind === 'furniture' && prev.uid === sel.uid);
     if (!same) this.render();
   }
 
@@ -386,9 +431,22 @@ export class GameUI {
     if (fresh.length) this.toast(`${fresh.map((id) => this.content.residents[id]?.name ?? id).join(' and ')} ${fresh.length > 1 ? 'are' : 'is'} Happy here!`, 2600);
   }
 
+  private taskReady = '';
+
+  /** Say when a task has just been finished, so its reward is not left waiting behind a small badge. */
+  private noticeTask(events: GameEvent[]): void {
+    const now = taskStates(this.getState(), this.content).find((t) => t.status === 'claimable')?.def;
+    const before = this.taskReady;
+    this.taskReady = now?.id ?? '';
+    if (!now || !events.length || now.id === before) return;
+    this.toast(`Task done: ${now.title}. Your reward is waiting in Tasks.`, 2800);
+  }
+
   onStateChanged(events: GameEvent[]): void {
     for (const e of events) this.announce(e);
+    this.soundFor(events);
     this.noticeHappy(events);
+    this.noticeTask(events);
     this.recordUndo(events);
     // Something changed by itself (the daily gift, a cloud save) while a dropdown is open: redraw once it closes.
     if (this.picking()) {
@@ -428,28 +486,60 @@ export class GameUI {
     this.page.addEventListener('focusout', finish, true);
   }
 
-  toast(text: string, ms = 1900): void {
+  private toasts: Array<{ text: string; ms: number }> = [];
+  private toastUntil = 0;
+  /** While several things are collected at once, their separate messages give way to one total. */
+  private hushed = false;
+
+  /**
+   * Messages take turns, so "reached Bond 5!" is not wiped out by "+1 Ribbon" a moment later. An answer to the player's
+   * own tap (`now`) goes straight up; small news (`minor`) is skipped when better news is waiting.
+   */
+  toast(text: string, ms = 1900, rank: 'now' | 'news' | 'minor' = 'news'): void {
+    if (this.hushed && rank !== 'now') return;
+    if (rank === 'now') {
+      this.toasts = [];
+      return this.showToast(text, ms);
+    }
+    if (this.toasts.some((x) => x.text === text)) return;
+    if (Date.now() >= this.toastUntil && !this.toasts.length) return this.showToast(text, ms);
+    if (rank === 'minor' && this.toasts.length) return;
+    this.toasts = [...this.toasts, { text, ms }].slice(-4);
+    // Don't make good news wait for the whole of the last message.
+    this.scheduleToast(Math.max(0, Math.min(this.toastUntil - Date.now(), 1500)));
+  }
+
+  private showToast(text: string, ms: number): void {
     const t = document.getElementById('toast')!;
     t.textContent = text;
     t.classList.add('show');
+    this.toastUntil = Date.now() + ms;
+    this.scheduleToast(this.toasts.length ? Math.min(ms, 1600) : ms);
+  }
+
+  private scheduleToast(wait: number): void {
     window.clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => t.classList.remove('show'), ms);
+    this.toastTimer = window.setTimeout(() => {
+      const next = this.toasts.shift();
+      if (next) this.showToast(next.text, next.ms);
+      else document.getElementById('toast')!.classList.remove('show');
+    }, wait);
   }
 
   // ---------- Ready list (Home) ----------
 
   private static readonly READY: Record<ReadyItem['kind'], { icon: string; glyph: string; label: (n: number) => string; act: string; collect?: boolean }> = {
-    happy: { icon: 'icon_mood', glyph: '☺', label: (n) => `${n} happy friend${n > 1 ? 's' : ''} left you gifts`, act: 'Collect', collect: true },
-    gather: { icon: 'icon_wood', glyph: '▤', label: (n) => `${n} gathering spot${n > 1 ? 's' : ''} ready`, act: 'Gather all', collect: true },
-    trip: { icon: 'icon_keepsake', glyph: '❖', label: (n) => (n > 1 ? `${n} friends back from trips` : 'Back from a trip'), act: 'Welcome', collect: true },
+    happy: { icon: 'icon_mood', glyph: '☺', label: (n) => `Gifts from ${n} friend${n > 1 ? 's' : ''}`, act: 'Collect', collect: true },
+    gather: { icon: 'icon_wood', glyph: '▤', label: (n) => `${n} spot${n > 1 ? 's' : ''} to gather`, act: 'Gather', collect: true },
+    trip: { icon: 'icon_keepsake', glyph: '❖', label: (n) => (n > 1 ? `${n} back from trips` : 'Back from a trip'), act: 'Welcome', collect: true },
     garden: { icon: 'garden_pot', glyph: '✿', label: (n) => `${n} plant${n > 1 ? 's' : ''} ready`, act: 'Garden' },
     garden_goal: { icon: 'icon_home_heart', glyph: '♥', label: () => 'Garden goal done', act: 'Claim', collect: true },
     research: { icon: 'icon_research', glyph: '✎', label: () => 'Study finished', act: 'Learn', collect: true },
     baking: { icon: 'icon_treats', glyph: '🍪', label: () => 'Treats are baked', act: 'Collect', collect: true },
     tasks: { icon: 'icon_tab_tasks', glyph: '✓', label: (n) => `${n} task reward${n > 1 ? 's' : ''}`, act: 'Claim', collect: true },
-    invitations: { icon: 'icon_tab_nookbook', glyph: '✉', label: (n) => `${n} friend${n > 1 ? 's' : ''} can be invited`, act: 'Invite' },
+    invitations: { icon: 'icon_tab_nookbook', glyph: '✉', label: (n) => `${n} to invite`, act: 'Invite' },
     series: { icon: 'icon_tab_nookbook', glyph: '★', label: (n) => `${n} series reward${n > 1 ? 's' : ''}`, act: 'Collect', collect: true },
-    parcels: { icon: 'icon_wish_stamp', glyph: '✉', label: () => 'A Friend Parcel to open', act: 'Open' },
+    parcels: { icon: 'icon_wish_stamp', glyph: '✉', label: () => 'Friend Parcel', act: 'Open' },
   };
 
   /** What is waiting right now, over the room on the Home screen. Folds down to a small button. */
@@ -457,11 +547,21 @@ export class GameUI {
     const box = this.readyBox;
     const items = this.tab === 'home' && !this.build && !this.revealing && this.selection.kind === 'none' && isRoomOpen(this.getState(), this.content, this.roomId) ? readySummary(this.getState(), this.content, Date.now()) : [];
     const open = prefs().readyOpen ?? true;
-    const key = `${open}|${items.map((i) => `${i.kind}:${i.count}`).join(',')}`;
+    const quiet = this.tab !== 'home' || this.build || this.revealing || this.selection.kind !== 'none';
+    const first = !quiet && levelFor(this.getState().hearts, this.content) < 4 ? taskStates(this.getState(), this.content).find((t) => t.status === 'active')?.def : undefined;
+    const key = `${open}|${first?.id ?? ''}|${items.map((i) => `${i.kind}:${i.count}`).join(',')}`;
     if (key === this.readyKey) return;
     this.readyKey = key;
     box.replaceChildren();
-    box.hidden = items.length === 0;
+    box.hidden = items.length === 0 && !first;
+    box.classList.toggle('only-task', items.length === 0);
+    if (box.hidden) return;
+    if (first && (open || !items.length)) {
+      // New players: the task to do now, right on the Home screen.
+      const row = el('div', 'ready-row ready-task');
+      row.append(uiIcon('icon_tab_tasks', '✓', 'ready-ico'), el('span', 'grow', first.title), button('Show', 'btn small', () => { this.tasksView = 'tasks'; this.setTab('tasks'); }));
+      box.append(row);
+    }
     if (!items.length) return;
     const total = items.reduce((a, i) => a + i.count, 0);
     box.classList.toggle('folded', !open);
@@ -475,7 +575,7 @@ export class GameUI {
     const bar = el('div', 'ready-bar');
     bar.append(head);
     const collectable = items.filter((i) => GameUI.READY[i.kind].collect);
-    if (open && collectable.length > 1) bar.append(button('Collect all', 'btn small primary', () => { for (const i of collectable) this.actReady(i.kind, true); }));
+    if (collectable.length > 1 || (!open && collectable.length)) bar.append(button('Collect all', 'btn small primary', () => this.collectAll()));
     box.append(bar);
     if (!open) return;
     const list = el('div', 'ready-list');
@@ -496,6 +596,24 @@ export class GameUI {
       list.append(row);
     }
     box.append(list);
+  }
+
+  /** Everything that can be collected from here, with one message for the lot. */
+  private collectAll(): void {
+    const before = { ...this.getState().wallet };
+    // Read the list again each time: a friend back from a trip can make a gift or a task ready.
+    const done = new Set<ReadyItem['kind']>();
+    this.hushed = true;
+    for (;;) {
+      const next = readySummary(this.getState(), this.content, Date.now()).find((i) => GameUI.READY[i.kind].collect && !done.has(i.kind));
+      if (!next) break;
+      done.add(next.kind);
+      this.actReady(next.kind, true);
+    }
+    this.hushed = false;
+    const after = this.getState().wallet;
+    const got = (Object.keys(CURRENCY) as Array<Currency | 'hearts'>).filter((c): c is Currency => c !== 'hearts' && (after[c] ?? 0) > (before[c] ?? 0)).map((c) => `${after[c] - before[c]} ${CURRENCY[c].name}`);
+    if (got.length) this.toast(`Collected ${got.join(', ')}`, 3400);
   }
 
   private actReady(kind: ReadyItem['kind'], quiet = false): void {
@@ -521,8 +639,10 @@ export class GameUI {
       case 'research': this.run({ type: 'finish_research', at: now }); break;
       case 'baking': this.run({ type: 'collect_baking', at: now }); break;
       case 'tasks':
-        for (const t of taskStates(this.getState(), this.content).filter((x) => x.status === 'claimable')) this.dispatch({ type: 'claim_task', taskId: t.def.id });
-        if (!quiet) this.toast('Rewards collected');
+        // Claiming one can make the next claimable.
+        for (let t = taskStates(this.getState(), this.content).find((x) => x.status === 'claimable'); t; t = taskStates(this.getState(), this.content).find((x) => x.status === 'claimable')) {
+          if (!this.dispatch({ type: 'claim_task', taskId: t.def.id }).ok) break;
+        }
         break;
       case 'invitations': this.tasksView = 'invitations'; this.setTab('tasks'); break;
       case 'series':
@@ -660,19 +780,17 @@ export class GameUI {
 
   private announce(e: GameEvent): void {
     switch (e.type) {
-      case 'level_up': {
-        const def = this.content.levels.find((l) => l.level === e.level);
-        const unlocked = def?.unlocks.map((u) => UNLOCK_NAMES[u] ?? u).join(', ');
-        this.toast(`Home Level ${e.level}!${unlocked ? ` Unlocked: ${unlocked}` : ''}`, 3200);
+      case 'level_up':
+        this.celebrateLevel(e.level);
         break;
-      }
       case 'crafted':
         this.toast(`Bought ${this.content.furniture[e.furnitureId]?.name ?? 'it'}! It's in your storage: tap Place to put it in a room.`, 2600);
         break;
       case 'resident_joined': {
-        const where = this.content.rooms[e.roomId]?.name ?? 'your home';
-        if (e.via === 'invitation') this.toast(`${this.content.residents[e.residentId]?.name} moved into the ${where}!`, 2600);
-        if (e.via === 'expedition') this.toast(`${this.content.residents[e.residentId]?.name} came home with you and moved into the ${where}!`, 3400);
+        const where = this.content.rooms[e.roomId]?.name ?? 'home';
+        const def = this.content.residents[e.residentId];
+        // A parcel has its own reveal.
+        if (def && e.via !== 'parcel') this.celebrateFriend(def, e.via === 'expedition' ? `${def.name} came home from the trip and moved into the ${where}.` : `${def.name} moved into the ${where}.`, e.roomId);
         break;
       }
       case 'room_bought':
@@ -689,7 +807,7 @@ export class GameUI {
         break;
       case 'ribbons_earned':
         // Arcade Ribbons are shown on the results card.
-        if (e.source !== 'arcade') this.toast(`+${e.amount} Ribbon${e.amount > 1 ? 's' : ''}`);
+        if (e.source !== 'arcade') this.toast(`+${e.amount} Ribbon${e.amount > 1 ? 's' : ''}`, 1300, 'minor');
         break;
       case 'companion_assigned': {
         const pet = this.content.companions[e.companionId]?.name ?? 'Companion';
@@ -702,14 +820,18 @@ export class GameUI {
       case 'resident_moved':
         this.toast(`${this.content.residents[e.residentId]?.name} now lives in the ${this.content.rooms[e.roomId]?.name}`);
         break;
-      case 'task_claimed':
-        this.toast('Reward collected');
+      case 'task_claimed': {
+        const reward = this.content.tasks.find((t) => t.id === e.taskId)?.reward ?? {};
+        this.toasts = this.toasts.filter((x) => !x.text.startsWith('Task done'));
+        this.toast(`Task reward: ${Object.entries(reward).map(([k, v]) => `${v} ${CURRENCY[k as Currency | 'hearts'].name}`).join(', ')}`, 2400);
         break;
+      }
       case 'played':
+        this.cheerFor(e.residentId);
         if (e.bondUp) this.toast(`${this.content.residents[e.residentId]?.name} reached Bond ${e.newBondLevel}!`, 2400);
         break;
       case 'form_upgraded':
-        this.toast(`${this.content.residents[e.residentId]?.name} has a new look!`, 2400);
+        this.celebrateLook(e.residentId);
         break;
       case 'baking_started':
         this.toast(`${this.content.baking?.recipes[e.recipeId]?.name ?? 'A batch'} is in the oven`, 2200);
@@ -718,6 +840,7 @@ export class GameUI {
         this.toast(`Fresh from the oven: +${e.treats} Treats${e.bonus ? ` (${e.bonus} extra from ${this.content.residents[e.bakerId ?? '']?.name ?? 'your baker'})` : ''}`, 2800);
         break;
       case 'treat_given':
+        this.cheerFor(e.residentId);
         this.toast(e.bondUp ? `${this.content.residents[e.residentId]?.name} loved it and reached Bond ${e.newBondLevel}!` : `${this.content.residents[e.residentId]?.name} loved the Treat`, 2200);
         break;
       case 'thread_traded':
@@ -794,7 +917,11 @@ export class GameUI {
         break;
       case 'series_claimed': {
         const gift = e.furnitureId ? this.content.furniture[e.furnitureId]?.name : null;
-        this.toast(`Series complete!${gift ? ` ${gift} is in your storage.` : ''}`, 3200);
+        const series = this.content.series.find((x) => x.id === e.seriesId)?.name ?? 'Series';
+        this.celebrate(() => this.partyCard({
+          art: artUrl(e.furnitureId ? `furn_${e.furnitureId}` : 'icon_home_heart'), title: `${series}: complete!`,
+          lines: ['Every friend in this series has a home with you.', ...(gift ? [`${gift} is in your storage.`] : [])], burst: true,
+        }));
         break;
       }
       default:
@@ -802,18 +929,129 @@ export class GameUI {
     }
   }
 
+  // ---------- big moments ----------
+
+  /** Cards waiting to be shown one after another: a new level, a new friend, a finished series. */
+  private party: Array<() => HTMLElement> = [];
+
+  private celebrate(card: () => HTMLElement): void {
+    this.party.push(card);
+    // Let everything that happened together be handled first.
+    window.setTimeout(() => this.nextParty(), 0);
+  }
+
+  private nextParty(): void {
+    if (this.revealing || this.arcade.isOpen || !this.party.length) return;
+    this.revealing = true;
+    this.reveal.replaceChildren(this.party.shift()!());
+    this.reveal.hidden = false;
+    this.readyKey = '';
+    this.renderReady();
+  }
+
+  private partyCard(o: { art: string | null; title: string; lines: Array<string | HTMLElement>; burst?: boolean; more?: { label: string; go: () => void } }): HTMLElement {
+    const card = el('div', 'reveal-card party');
+    const pic = el('div', 'party-art');
+    if (o.burst) {
+      const burst = cardArt('ui_star_burst');
+      if (burst) {
+        burst.className = 'party-burst';
+        pic.append(burst);
+      }
+    }
+    if (o.art) {
+      const img = el('img', 'party-pic');
+      img.src = o.art;
+      img.alt = '';
+      pic.append(img);
+    }
+    const info = el('div');
+    info.append(el('h2', '', o.title));
+    for (const l of o.lines) info.append(typeof l === 'string' ? el('p', '', l) : l);
+    const acts = el('div', 'actions');
+    acts.append(button('Lovely!', 'btn primary', () => this.closeReveal()));
+    if (o.more) {
+      const { label, go } = o.more;
+      acts.append(button(label, 'btn', () => {
+        this.closeReveal();
+        go();
+      }));
+    }
+    info.append(acts);
+    card.append(pic, info);
+    return card;
+  }
+
+  /** A new Home Level, with what it opens and who can be invited now. */
+  private celebrateLevel(level: number): void {
+    const def = this.content.levels.find((l) => l.level === level);
+    const news = (def?.unlocks ?? []).map((u) => UNLOCK_NAMES[u] ?? u);
+    const goods = Object.values(this.content.recipes).filter((r) => r.requiresLevel === level).map((r) => this.content.furniture[r.furnitureId]?.name ?? '').filter(Boolean);
+    const guests = Object.values(this.content.invitations).filter((i) => i.requiresLevel === level).map((i) => this.content.residents[i.residentId]).filter((r): r is ResidentDef => !!r && !(r.id in this.getState().residents));
+    this.celebrate(() => {
+      sound.play('level');
+      const lines: Array<string | HTMLElement> = [];
+      if (news.length) lines.push(`Now open: ${news.join(', ')}.`);
+      if (goods.length) lines.push(`New in the Shop: ${goods.length > 4 ? `${goods.slice(0, 3).join(', ')} and ${goods.length - 3} more` : goods.join(', ')}.`);
+      if (guests.length) {
+        const row = el('p', 'party-guests');
+        for (const g of guests) {
+          const face = el('img');
+          setPortrait(face, g, { silhouette: true });
+          face.alt = '';
+          row.append(face);
+        }
+        row.append(document.createTextNode(guests.length > 1 ? 'New friends would like an invitation.' : 'A new friend would like an invitation.'));
+        lines.push(row);
+      }
+      if (!lines.length) lines.push('Your home feels a little warmer.');
+      return this.partyCard({
+        art: artUrl('icon_home_heart'), title: `Home Level ${level}!`, lines, burst: true,
+        more: guests.length ? { label: 'Invitations', go: () => { this.tasksView = 'invitations'; this.setTab('tasks'); } } : undefined,
+      });
+    });
+  }
+
+  private celebrateFriend(def: ResidentDef, where: string, roomId: string): void {
+    this.celebrate(() => {
+      sound.play('reveal_rare');
+      window.setTimeout(() => sound.voice(def.id, 'happy'), 900);
+      return this.partyCard({ art: portraitUrl(def), title: `${def.name} is home!`, lines: [where, def.tagline], burst: true, more: { label: 'Say hello', go: () => { this.showRoom(roomId); this.getScene()?.welcome(def.id); } } });
+    });
+  }
+
+  private celebrateLook(id: string): void {
+    const def = this.content.residents[id];
+    if (!def) return;
+    this.celebrate(() => {
+      sound.voice(id, 'happy');
+      return this.partyCard({ art: portraitUrl(def, { decorated: true }), title: `${def.name}'s new look`, lines: [`${def.name} is Decorated now. A costume goes over the top.`], burst: true });
+    });
+  }
+
+  private cheerFor(id: string): void {
+    if (this.detailId !== id) return;
+    this.cheer = { id, until: Date.now() + 1500 };
+    sound.voice(id, 'happy');
+    window.setTimeout(() => { if (this.detailId === id && !this.picking()) this.render(); }, 1550);
+  }
+
   private run(cmd: CommandInput): GameEvent[] | null {
     const res = this.dispatch(cmd);
     if (!res.ok) {
-      this.toast(errorText(res.error));
+      this.toast(errorText(res.error), 2200, 'now');
+      sound.play('no');
       return null;
     }
     return res.events;
   }
 
   /** The daily gift arrives by itself the first time the game is open on a new day. */
+  /** True while cloud save is still finding out which save to use. */
+  giftsHeld = false;
+
   private claimDailyGift(): void {
-    if (this.revealing || this.arcade.isOpen) return;
+    if (this.giftsHeld || this.revealing || this.arcade.isOpen) return;
     if (dailyGiftReady(this.getState(), this.content, Date.now())) this.run({ type: 'claim_daily_gift', at: Date.now() });
   }
 
@@ -825,7 +1063,7 @@ export class GameUI {
       (this.tab === 'explore' && (this.exploreView === 'outdoors' || this.exploreView === 'kitchen' || this.exploreView === 'garden')) ||
       (this.tab === 'research' && !!this.getState().research.active);
     // Don't redraw under an open dropdown (Lives in, Companion, who goes exploring or bakes): it would close it.
-    if (hasCountdown && !this.revealing && !this.arcade.isOpen && !this.picking()) this.render();
+    if (hasCountdown && !this.revealing && !this.arcade.isOpen && !this.picking()) this.renderLive();
     else this.renderBadges();
   }
 
@@ -843,7 +1081,102 @@ export class GameUI {
     }
   }
 
+  // ---------- settings ----------
+
+  private readonly settings = document.getElementById('settings')!;
+
+  private wireSettings(): void {
+    const open = document.getElementById('set-btn')!;
+    open.addEventListener('click', () => {
+      this.materials.hidden = true;
+      this.settings.hidden = !this.settings.hidden;
+      if (!this.settings.hidden) this.renderSettings();
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.settings.hidden && !this.settings.contains(e.target as Node) && !open.contains(e.target as Node)) this.settings.hidden = true;
+    }, true);
+    // Added to the home screen, the game already fills the screen: no button needed.
+    const filled = window.matchMedia?.('(display-mode: fullscreen), (display-mode: standalone)');
+    if (filled?.matches && !document.fullscreenElement) document.getElementById('fs-btn')!.hidden = true;
+  }
+
+  /** Settings belong to this device, not to the save. */
+  private renderSettings(): void {
+    const box = this.settings;
+    box.replaceChildren(el('h3', '', 'Settings'));
+    const row = (name: string, about: string, on: boolean, change: (next: boolean) => void) => {
+      const line = el('div', 'set-row');
+      const words = el('div', 'grow');
+      words.append(el('b', '', name), el('p', '', about));
+      const t = button(on ? 'On' : 'Off', `btn small${on ? ' primary' : ''}`, () => {
+        change(!on);
+        this.renderSettings();
+      });
+      t.setAttribute('role', 'switch');
+      t.setAttribute('aria-checked', String(on));
+      t.setAttribute('aria-label', name);
+      line.append(words, t);
+      box.append(line);
+    };
+    row('Music', 'A little music box, softer at night.', sound.musicOn, (on) => sound.setMusic(on));
+    row('Sounds', "Taps, rewards and your friends' voices.", sound.soundOn, (on) => sound.setSound(on));
+    row('Day and night', "Rooms follow your phone's clock.", prefs().daylight ?? true, (on) => {
+      setPrefs({ daylight: on });
+      this.getScene()?.followClock();
+    });
+    row('Gentle motion', 'No bouncing, shaking or floating numbers.', !!prefs().reducedMotion, (on) => {
+      setPrefs({ reducedMotion: on });
+      document.body.classList.toggle('reduce-motion', on);
+    });
+  }
+
+  // ---------- sound ----------
+
+  /** Every button makes a soft tap; the main tabs have their own. */
+  private wireTapSounds(): void {
+    document.addEventListener('click', (e) => {
+      const b = e.target instanceof Element ? e.target.closest('button') : null;
+      if (!b || b.disabled) return;
+      sound.play(b.classList.contains('tab') ? 'tab' : 'tap');
+    }, true);
+  }
+
+  /** One sound for what just happened: the most special thing in the list wins. */
+  private soundFor(events: GameEvent[]): void {
+    let best: { name: Effect; rank: number } | null = null;
+    for (const e of events) {
+      const s = EVENT_SOUND[e.type];
+      if (!s) continue;
+      const bondUp = 'bondUp' in e && e.bondUp;
+      const name: Effect = bondUp ? 'bond' : s[0];
+      const rank = bondUp ? 8 : s[1];
+      if (!best || rank > best.rank) best = { name, rank };
+    }
+    if (!best) return;
+    sound.play(best.name);
+    if (best.rank >= 5) sound.buzz(best.rank >= 8 ? 25 : 12);
+  }
+
   // ---------- rendering ----------
+
+  /** Redraw when only time has passed: countdowns move on, everything else stays exactly where it is. */
+  private renderLive(): void {
+    const { page, panel } = this;
+    const nextPage = document.createElement('section');
+    const nextPanel = document.createElement('aside');
+    this.page = nextPage;
+    this.panel = nextPanel;
+    try {
+      this.drawPage();
+      this.drawPanel();
+    } finally {
+      this.page = page;
+      this.panel = panel;
+    }
+    if (this.tab !== 'home') refreshInPlace(page, nextPage);
+    if (!panel.hidden) refreshInPlace(panel, nextPanel);
+    this.renderBadges();
+  }
 
   private render(): void {
     this.renderTop();
@@ -853,13 +1186,33 @@ export class GameUI {
     this.renderPanel();
     this.page.hidden = this.tab === 'home';
     const scroll = this.page.scrollTop;
+    const lists = this.listScroll(this.page);
     this.page.replaceChildren();
+    this.drawPage();
+    this.page.scrollTop = scroll;
+    lists();
+    // The garden and the yard have their own tune.
+    if (!this.arcade.isOpen) sound.setOver(this.tab === 'explore' && (this.exploreView === 'garden' || this.exploreView === 'outdoors') ? 'outdoors' : null);
+  }
+
+  private listPlace = '';
+
+  /** Remember how far each list inside this element is scrolled; the answer puts them back, if it is still the same list. */
+  private listScroll(root: HTMLElement): () => void {
+    const place = [this.tab, this.exploreView, this.gardenView, this.gardenTab, this.gardenPot, this.giftFrom, this.detailId, this.aboutOpen, this.build, this.pending?.defId].join('|');
+    const same = place === this.listPlace;
+    this.listPlace = place;
+    const spots = ['.gbody', '.profile-info', '.outdoors > .card'];
+    const tops = same ? spots.map((q) => [...root.querySelectorAll(q)].map((x) => x.scrollTop)) : [];
+    return () => tops.forEach((list, i) => root.querySelectorAll(spots[i]!).forEach((x, k) => { x.scrollTop = list[k] ?? 0; }));
+  }
+
+  private drawPage(): void {
     if (this.tab === 'tasks') this.renderTasks();
     if (this.tab === 'nookbook') this.renderNookbook();
     if (this.tab === 'explore') this.renderExplore();
     if (this.tab === 'research') this.renderResearch();
     if (this.tab === 'shop') this.shop.render(this.page);
-    this.page.scrollTop = scroll;
   }
 
   private renderTop(): void {
@@ -915,10 +1268,26 @@ export class GameUI {
 
   // ---------- right panel (Home tab) ----------
 
+  private trayShown = false;
+  private trayTop = 0;
+
   private renderPanel(): void {
     const panel = this.panel;
     const wasHidden = panel.hidden;
+    // The storage list stays where it was from one piece to the next.
+    const tray = this.build && !this.pending;
+    if (this.trayShown) this.trayTop = panel.scrollTop;
     panel.replaceChildren();
+    panel.hidden = !this.drawPanel();
+    panel.scrollTop = tray ? this.trayTop : 0;
+    this.trayShown = tray;
+    if (!this.build) this.trayTop = 0;
+    if (wasHidden !== panel.hidden) this.onLayoutChange();
+  }
+
+  /** Fill the side panel; false when there is nothing to show in it. */
+  private drawPanel(): boolean {
+    const panel = this.panel;
     let show = false;
     if (this.tab === 'home' && !isRoomOpen(this.getState(), this.content, this.roomId)) {
       show = true;
@@ -934,8 +1303,7 @@ export class GameUI {
       show = true;
       this.renderResidentPanel(panel, this.selection.id, this.selection.status);
     }
-    panel.hidden = !show;
-    if (wasHidden !== panel.hidden) this.onLayoutChange();
+    return show;
   }
 
   private renderLockedRoom(panel: HTMLElement, roomId: string): void {
@@ -946,13 +1314,11 @@ export class GameUI {
     const unlocked = isUnlocked(s, this.content, access.unlock);
     const lvl = this.content.levels.find((l) => l.unlocks.includes(access.unlock))?.level;
     panel.append(el('p', 'sub', unlocked ? `Open the ${room.name} to decorate it and give residents more space.` : `Opens at Home Level ${lvl}.`));
-    const req = el('div', 'req');
-    const cost = el('span', canAfford(s, access.cost) ? 'ok' : 'no');
-    cost.append(...costChips(access.cost, ''));
-    req.append(cost);
+    const req = el('div', 'price-row');
+    req.append(...priceChips(access.cost, s.wallet, true));
     panel.append(req);
     const acts = el('div', 'acts');
-    acts.append(button(`Open the ${room.name}`, 'act primary wide', () => this.run({ type: 'buy_room', roomId, kind: 'open' }), !unlocked));
+    acts.append(button(`Open the ${room.name}`, 'act primary wide', () => this.run({ type: 'buy_room', roomId, kind: 'open' }), !unlocked || !canAfford(s, access.cost)));
     panel.append(acts);
     panel.append(el('p', 'hint', 'Tip: the Yard has a woodpile and a berry bush you can gather from in Explore.'));
   }
@@ -982,23 +1348,42 @@ export class GameUI {
     panel.append(tools);
 
     const inv = s.inventory;
+    let any = false;
     for (const group of GROUPS) {
       if ((group.layer === 'wall' || group.layer === 'ceiling') && room.walls === false) continue;
       const defs = Object.values(this.content.furniture).filter((d) => d.layer === group.layer && (inv[d.id] ?? 0) > 0);
+      if (defs.length === 0) continue;
+      any = true;
       panel.append(el('h3', '', group.label));
-      if (defs.length === 0) {
-        panel.append(el('p', 'hint', 'Nothing in storage. Buy furniture in the Shop.'));
-        continue;
-      }
       const tray = el('div', 'tray');
       for (const def of defs) {
-        const b = el('button', 'chip');
-        b.append(el('span', '', def.name), el('span', 'n', `×${inv[def.id]}`));
+        const b = el('button', 'chip pic');
+        b.append(this.furniturePicture(def.id));
+        if (inv[def.id]! > 1) b.append(el('span', 'n', `×${inv[def.id]}`));
+        b.append(el('span', 'nm', def.name), moodChips(def.tags));
         b.addEventListener('click', () => this.getScene()?.beginPlace(def.id));
         tray.append(b);
       }
       panel.append(tray);
     }
+    if (!any) panel.append(el('p', 'hint', 'Your storage is empty. Tap furniture in the room to move it, or get more in the Shop.'));
+  }
+
+  /** A piece of furniture as a small picture; a succulent on show is its own plant. */
+  private furniturePicture(id: string): HTMLElement {
+    const pic = cardArt(`furn_${id}`);
+    if (pic) {
+      pic.className = 'chip-pic';
+      return pic;
+    }
+    const plant = this.content.furniture[id]?.succulent;
+    const g = this.content.garden;
+    const species = plant && g?.species[plant.speciesId];
+    const colour = plant && g?.colours[plant.colour];
+    const img = el('img', 'chip-pic');
+    img.alt = '';
+    if (g && species && colour) img.src = succulentImage(species, { seedling: g.seedlingColour }, colour, 1, () => this.render(), { pattern: plant.pattern, sun: false }) ?? succulentArtUrl(species) ?? '';
+    return img;
   }
 
   private renderPending(panel: HTMLElement, e: PendingEdit): void {
@@ -1053,7 +1438,10 @@ export class GameUI {
     if (happy) panel.append(happy);
     else panel.append(el('p', 'hint', def.tagline));
     const acts = el('div', 'acts');
-    acts.append(this.playButton(id, 'act primary'), button('Open page', 'act wide', () => this.openCharacter(id)));
+    acts.append(this.playButton(id, 'act primary'));
+    const treat = this.treatButton(id, 'act wide');
+    if (treat) acts.append(treat);
+    acts.append(button('Open page', 'act', () => this.openCharacter(id)), button('Next ›', 'act', () => this.nextFriend(id)));
     panel.append(acts);
   }
 
@@ -1073,10 +1461,38 @@ export class GameUI {
       return line;
     }
     line.append(document.createTextNode('Needs'));
-    for (const t of st.tags.filter((x) => !x.ok)) line.append(el('span', 'tag want', `${t.tag} ${t.have}/${t.need}`));
-    line.append(document.createTextNode('here'));
+    const lacking = st.tags.filter((x) => !x.ok);
+    for (const t of lacking) line.append(el('span', 'tag want', `${t.tag} ${t.have}/${t.need}`));
+    line.append(document.createTextNode('here'), button('Find decor', 'link', () => { this.shop.open('furniture', { moods: lacking.map((t) => t.tag) }); this.setTab('shop'); }));
     line.title = `More ${st.tags.filter((x) => !x.ok).map((x) => x.tag).join(' and ')} decor in the ${this.content.rooms[st.room]?.name ?? 'room'} makes ${this.content.residents[id]?.name} Happy`;
     return line;
+  }
+
+  /** On to the next friend in this room, then to the next room with someone in it. */
+  private nextFriend(id: string): void {
+    const scene = this.getScene();
+    if (!scene) return;
+    const here = scene.residentIds;
+    const next = here[here.indexOf(id) + 1];
+    if (next) {
+      scene.selectResident(next);
+      return;
+    }
+    const s = this.getState();
+    const rooms = this.content.roomOrder.filter((r) => isRoomOpen(s, this.content, r) && s.residentOrder.some((x) => s.residents[x]?.room === r && !onTrip(s, x)));
+    const room = rooms[(rooms.indexOf(this.roomId) + 1) % Math.max(1, rooms.length)];
+    if (room && room !== this.roomId) this.showRoom(room);
+    const first = scene.residentIds[0];
+    if (first) scene.selectResident(first);
+  }
+
+  /** "Give a Treat", once baking is open. */
+  private treatButton(id: string, cls: string): HTMLButtonElement | null {
+    const s = this.getState();
+    const { baking } = this.content;
+    if (!baking || levelFor(s.hearts, this.content) < (this.content.levels.find((l) => l.unlocks.includes('baking'))?.level ?? 99)) return null;
+    const given = treatGivenToday(s, this.content, id, Date.now());
+    return button(given ? 'Treat given today' : `Give a Treat (${s.wallet.treats})`, cls, () => this.run({ type: 'give_treat', residentId: id, at: Date.now() }), onTrip(s, id) || given || !canAfford(s, baking.giftCost));
   }
 
   private playButton(id: string, cls: string): HTMLButtonElement {
@@ -1133,21 +1549,6 @@ export class GameUI {
     if (doneCount === all.length) this.page.prepend(el('p', 'muted', 'Every task is done. Your home is complete!'));
     const extra = this.tasksExtra?.();
     if (extra) this.page.append(extra);
-    // Settings that belong to this device, not the save.
-    const set = el('div', 'card settings');
-    const row = el('div', 'spot-row');
-    const body = el('div', 'grow');
-    body.append(el('b', '', 'Gentle motion'), el('p', '', 'Calmer animations: no bouncing, shaking or floating numbers.'));
-    const on = !!prefs().reducedMotion;
-    const t = button(on ? 'On' : 'Off', `btn${on ? ' primary' : ''}`, () => {
-      setPrefs({ reducedMotion: !on });
-      document.body.classList.toggle('reduce-motion', !on);
-      this.render();
-    });
-    t.setAttribute('aria-pressed', String(on));
-    row.append(body, t);
-    set.append(el('h3', '', 'Settings'), row);
-    this.page.append(set);
   }
 
   /** Friends who can be invited now, and a peek at the next one. */
@@ -1188,6 +1589,8 @@ export class GameUI {
       cell.style.flexDirection = 'column';
       cell.append(button('Invite', 'btn primary', () => this.run({ type: 'invite', residentId: id }), !st.ready));
       if (st.levelOk && st.roomOpen && !st.ready) cell.append(button('Decorate', 'btn', () => { this.showRoom(st.def.roomId); this.setBuild(true); }));
+      const lacking = st.atmosphere.filter((a) => !a.ok).map((a) => a.tag);
+      if (st.levelOk && lacking.length) cell.append(button('Find decor', 'btn', () => { this.shop.open('furniture', { moods: lacking }); this.setTab('shop'); }));
       row.append(img, body, cell);
       card.append(row);
       this.page.append(card);
@@ -1259,6 +1662,8 @@ export class GameUI {
     const waitsForLevel = status === 'locked' && levelFor(this.getState().hearts, this.content) < (def.fromLevel ?? 1);
     const h = el('h3', '', waitsForLevel ? 'A new chapter' : status === 'locked' ? 'Next task' : def.title);
     if (status === 'locked' && !waitsForLevel) h.prepend(uiIcon('icon_lock', '🔒'));
+    const far = status === 'active' ? taskProgress(this.getState(), this.content, def.condition) : null;
+    if (far) h.append(el('span', 'task-far', `${far.have}/${far.need}`));
     body.append(h);
     body.append(el('p', '', waitsForLevel ? `Opens at Home Level ${def.fromLevel}. Play with your friends, upgrade their looks and craft new things to earn Home Hearts.` : status === 'locked' ? 'Finish the task above to reveal it.' : def.description));
     if (status !== 'locked' && status !== 'claimed') {
@@ -1268,18 +1673,19 @@ export class GameUI {
     }
     row.append(body);
     if (status === 'claimable') row.append(button('Claim', 'btn primary', () => this.run({ type: 'claim_task', taskId: def.id })));
-    else if (status === 'active' && def.goTo) row.append(button('Go', 'btn', () => this.go(def.goTo!, taskRoom(def))));
+    else if (status === 'active' && def.goTo) row.append(button('Go', 'btn', () => this.go(def.goTo!, taskRoom(def), taskFriend(def))));
     else if (status === 'claimed') row.append(el('span', 'muted', 'Done'));
     card.append(row);
     return card;
   }
 
-  private go(target: NonNullable<TaskDef['goTo']>, roomId?: string): void {
+  private go(target: NonNullable<TaskDef['goTo']>, roomId?: string, who?: string): void {
     if (target === 'build') {
       this.setTab('home');
       if (roomId) this.showRoom(roomId);
       if (isRoomOpen(this.getState(), this.content, this.roomId)) this.setBuild(true);
-    } else if (target === 'nookbook') this.setTab('nookbook');
+    } else if (target === 'nookbook' && who && who in this.getState().residents) this.openCharacter(who);
+    else if (target === 'nookbook') this.setTab('nookbook');
     else if (target === 'parcels' || target === 'explore' || target === 'kitchen') {
       this.exploreView = target === 'explore' ? 'outdoors' : target;
       this.setTab('explore');
@@ -1367,6 +1773,7 @@ export class GameUI {
         tag.title = 'Happy';
         card.append(tag);
       }
+      if (owned && r.id !== 'snug' && !s.flags.includes(`viewed:${r.id}`)) card.append(el('span', 'new-tag', 'New'));
       card.addEventListener('click', () => this.openDetail(r.id));
       grid.append(card);
     }
@@ -1399,6 +1806,8 @@ export class GameUI {
   }
 
   private aboutOpen = false;
+  /** A friend who has just been played with or given something, cheering on their page. */
+  private cheer: { id: string; until: number } | null = null;
 
   private renderDetail(id: string): void {
     const s = this.getState();
@@ -1412,10 +1821,36 @@ export class GameUI {
     setPortrait(img, def, { silhouette: !owned, decorated: owned?.form === 'decorated', costume: owned?.costume });
     img.alt = owned ? def.name : 'Not yet found';
     left.append(img);
+    if (owned && this.cheer?.id === id && Date.now() < this.cheer.until) {
+      const happy = owned.costume ? null : charKey(id, 'happy', owned.form === 'decorated');
+      const url = happy ? artUrl(happy) : null;
+      if (url) img.src = url;
+      img.classList.add('cheer');
+      const heart = cardArt('icon_home_heart');
+      if (heart) {
+        heart.className = 'cheer-heart';
+        left.append(heart);
+      }
+    }
     if (owned) {
+      const foot = el('div', 'profile-foot');
       const about = button(`About ${def.name} ${this.aboutOpen ? '▴' : '▾'}`, 'btn small about-btn', () => { this.aboutOpen = !this.aboutOpen; this.render(); });
       about.setAttribute('aria-expanded', String(this.aboutOpen));
-      left.append(about);
+      foot.append(about);
+      if (s.residentOrder.length > 1) {
+        // Leaf through the friends without going back to the Book.
+        const leaf = (glyph: string, name: string, by: number) => {
+          const b = button(glyph, 'btn small leaf', () => {
+            const all = s.residentOrder;
+            this.openDetail(all[(all.indexOf(id) + by + all.length) % all.length]!);
+          });
+          b.setAttribute('aria-label', name);
+          return b;
+        };
+        foot.prepend(leaf('‹', 'Previous friend', -1));
+        foot.append(leaf('›', 'Next friend', 1));
+      }
+      left.append(foot);
     }
     const right = el('div', 'profile-info card');
     const title = el('div', 'profile-title');
@@ -1465,12 +1900,8 @@ export class GameUI {
 
     const acts = el('div', 'profile-acts');
     acts.append(this.playButton(id, 'btn primary big'));
-    if (this.content.baking && levelFor(s.hearts, this.content) >= (this.content.levels.find((l) => l.unlocks.includes('baking'))?.level ?? 99)) {
-      const away = onTrip(s, id);
-      const given = treatGivenToday(s, this.content, id, Date.now());
-      const afford = canAfford(s, this.content.baking.giftCost);
-      acts.append(button(given ? 'Treat given today' : `Give a Treat (${s.wallet.treats})`, 'btn', () => this.run({ type: 'give_treat', residentId: id, at: Date.now() }), away || given || !afford));
-    }
+    const treat = this.treatButton(id, 'btn');
+    if (treat) acts.append(treat);
     const upgrade = this.content.formUpgrades.find((u) => u.form === 'decorated');
     if (upgrade && owned.form === 'original') {
       const bondOk = bond.level >= upgrade.requiresBond;
@@ -1519,6 +1950,7 @@ export class GameUI {
     }
     if (!current) none.selected = true;
     select.addEventListener('change', () => {
+      select.blur();
       if (select.value) this.run({ type: 'assign_companion', companionId: select.value, residentId: id });
       else if (current) this.run({ type: 'assign_companion', companionId: current, residentId: null });
     });
@@ -1567,14 +1999,47 @@ export class GameUI {
       if (!isRoomOpen(s, this.content, roomId)) continue;
       const count = residentsInRoom(s, roomId).length;
       const full = roomId !== current && count >= this.content.rules.maxResidentsPerRoom;
-      const opt = el('option', '', `${this.content.rooms[roomId]!.name} (${count}/${this.content.rules.maxResidentsPerRoom})${full ? ' · full' : ''}`);
+      const opt = el('option', '', `${this.content.rooms[roomId]!.name} (${count}/${this.content.rules.maxResidentsPerRoom})${full ? ' · swap' : ''}`);
       opt.value = roomId;
-      opt.disabled = full;
       opt.selected = roomId === current;
       select.append(opt);
     }
-    select.addEventListener('change', () => this.run({ type: 'move_resident', residentId: id, roomId: select.value }));
+    select.addEventListener('change', () => {
+      const to = select.value;
+      select.blur();
+      if (residentsInRoom(this.getState(), to).length < this.content.rules.maxResidentsPerRoom) this.run({ type: 'move_resident', residentId: id, roomId: to });
+      else this.askSwap(id, to);
+      this.render();
+    });
     return select;
+  }
+
+  /** A full room: choose who trades places. */
+  private askSwap(id: string, roomId: string): void {
+    const name = this.content.residents[id]?.name ?? '';
+    const box = el('div', 'confirm');
+    const card = el('div', 'confirm-card swap');
+    card.append(el('h3', '', `The ${this.content.rooms[roomId]?.name} is full`), el('p', '', `Who would like to trade rooms with ${name}?`));
+    const who = el('div', 'swap-who');
+    const s = this.getState();
+    for (const other of residentsInRoom(s, roomId)) {
+      const def = this.content.residents[other];
+      if (!def) continue;
+      const b = el('button', 'swap-face');
+      const img = el('img');
+      setPortrait(img, def, { decorated: s.residents[other]?.form === 'decorated', costume: s.residents[other]?.costume });
+      img.alt = '';
+      b.append(img, el('span', '', def.name));
+      b.addEventListener('click', () => {
+        box.remove();
+        this.run({ type: 'swap_residents', residentId: id, withId: other });
+      });
+      who.append(b);
+    }
+    card.append(who, button('Not now', 'btn', () => box.remove()));
+    box.append(card);
+    box.addEventListener('click', (e) => { if (e.target === box) box.remove(); });
+    document.getElementById('stage-wrap')!.append(box);
   }
 
   // ---------- Explore: gathering, expeditions and Mystery Parcels ----------
@@ -1661,7 +2126,7 @@ export class GameUI {
       opt.selected = id === this.tripResident;
       select.append(opt);
     }
-    select.addEventListener('change', () => { this.tripResident = select.value; });
+    select.addEventListener('change', () => { this.tripResident = select.value; select.blur(); });
     pickRow.append(select);
     card.append(pickRow);
     for (const route of Object.values(this.content.expeditions)) {
@@ -1738,7 +2203,7 @@ export class GameUI {
         opt.selected = id === this.bakerPick;
         select.append(opt);
       }
-      select.addEventListener('change', () => { this.bakerPick = select.value; this.render(); });
+      select.addEventListener('change', () => { this.bakerPick = select.value; select.blur(); this.render(); });
       pickRow.append(select);
       card.append(pickRow);
     } else {
@@ -1959,6 +2424,7 @@ export class GameUI {
         if (this.pollenFrom === i) slot.classList.add('picked');
       }
       slot.addEventListener('click', () => {
+        this.giftFrom = null;
         const fromPot = this.pollenFrom;
         if (fromPot !== null && canTake(i)) {
           this.pollenFrom = null;
@@ -1991,7 +2457,7 @@ export class GameUI {
     const bagCount = Object.values(s.garden.seeds).reduce((a, b) => a + b, 0);
     const tabs = el('div', 'gtabs');
     for (const [t, label, dot] of [['plants', 'Plants', false], ['bag', `Seed Bag${bagCount ? ` ${bagCount}` : ''}`, false], ['goals', 'Goals', !!goal?.done]] as Array<[typeof this.gardenTab, string, boolean]>) {
-      const b = button(label, `gtab${this.gardenTab === t ? ' on' : ''}`, () => { this.gardenTab = t; this.render(); });
+      const b = button(label, `gtab${this.gardenTab === t ? ' on' : ''}`, () => { this.gardenTab = t; this.giftFrom = null; this.render(); });
       if (dot && this.gardenTab !== t) b.append(el('span', 'dot'));
       tabs.append(b);
     }
@@ -2005,7 +2471,9 @@ export class GameUI {
 
     if (this.giftFrom !== null && giftPlant) {
       const pot = this.giftFrom;
-      body.append(el('b', '', `Give ${succulentName(this.content, giftPlant.speciesId, giftPlant.colour, giftPlant.pattern)} to:`));
+      const ask = el('div', 'gift-ask');
+      ask.append(el('b', 'grow', `Give ${succulentName(this.content, giftPlant.speciesId, giftPlant.colour, giftPlant.pattern)} to:`), button('Cancel', 'btn small', () => { this.giftFrom = null; this.render(); }));
+      body.append(ask);
       const who = el('div', 'gift-who');
       for (const id of s.residentOrder.filter((r) => !onTrip(s, r))) {
         const given = treatGivenToday(s, this.content, id, now);
@@ -2013,7 +2481,7 @@ export class GameUI {
         if (given) b.title = 'Already had a gift today';
         who.append(b);
       }
-      body.append(who, button('Cancel', 'btn small', () => { this.giftFrom = null; this.render(); }));
+      body.append(who);
     } else if (this.gardenTab === 'plants') {
       if (this.pollenFrom !== null && fromPlant) {
         const bar = el('div', 'pollen-bar');
@@ -2073,10 +2541,10 @@ export class GameUI {
               acts.append(el('span', 'muted wide', `Flowers in ${clock(st.bloomAt - now)}`));
             }
             if (st.offsetReady) acts.append(button('Take offset', 'btn', () => this.run({ type: 'take_offset', pot: i, at: Date.now() })));
-            if (!plant.pod && s.residentOrder.length) acts.append(iconButton('icon_give', '🎁', 'Give', 'btn', () => { this.giftFrom = i; this.pollenFrom = null; this.render(); }));
-            if (!plant.pod) acts.append(iconButton('icon_show', '✦', 'Put on show', 'btn', () => this.run({ type: 'display_succulent', pot: i, at: Date.now() })));
             const price = succulentSellPrice(this.content, plant).buttons ?? 0;
             acts.append(iconButton('icon_buttons', '●', `Sell · ${price}`, 'btn', () => this.run({ type: 'sell_succulent', pot: i, at: Date.now() }), !!plant.pod));
+            if (!plant.pod && s.residentOrder.length) acts.append(iconButton('icon_give', '🎁', 'Give', 'btn', () => { this.giftFrom = i; this.pollenFrom = null; this.render(); }));
+            if (!plant.pod) acts.append(iconButton('icon_show', '✦', 'Put on show', 'btn', () => this.run({ type: 'display_succulent', pot: i, at: Date.now() })));
             body.append(acts);
           }
         }
@@ -2372,7 +2840,8 @@ export class GameUI {
     const opened = events?.find((e): e is Extract<GameEvent, { type: 'parcel_opened' }> => e.type === 'parcel_opened');
     if (!opened) return;
     this.revealing = true;
-    const reduced = (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false) || !!prefs().reducedMotion;
+    const reduced = gentleMotion();
+    sound.play('rustle');
     const r = this.reveal;
     r.replaceChildren();
     r.hidden = false;
@@ -2407,6 +2876,10 @@ export class GameUI {
     r.replaceChildren();
     const card = el('div', 'reveal-card');
     const { record } = e;
+    const special = record.kind === 'resident' && !record.duplicate;
+    sound.play(special ? 'reveal_rare' : 'reveal');
+    sound.buzz(special ? 30 : 12);
+    if (special) window.setTimeout(() => sound.voice(record.id, 'happy'), 900);
     let art: HTMLElement;
     let title = this.outcomeName(record.kind, record.id);
     const lines: string[] = [];
@@ -2450,6 +2923,7 @@ export class GameUI {
     this.reveal.hidden = true;
     this.reveal.replaceChildren();
     this.render();
+    window.setTimeout(() => this.nextParty(), 200);
   }
 }
 
@@ -2485,5 +2959,13 @@ function taskRoom(def: TaskDef): string | undefined {
   const c = def.condition;
   if (c.kind === 'placed' || c.kind === 'room_items') return c.roomId;
   if (c.kind === 'purchased') return c.key.split(':')[0];
+  return undefined;
+}
+
+/** The friend a task is about, so "Go" can open their page. */
+function taskFriend(def: TaskDef): string | undefined {
+  const c = def.condition;
+  if (c.kind === 'form') return c.residentId;
+  if (c.kind === 'flag' && c.flag.startsWith('viewed:')) return c.flag.slice('viewed:'.length);
   return undefined;
 }

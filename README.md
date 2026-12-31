@@ -16,7 +16,7 @@ npm run typecheck
 npm run build      # production bundle in apps/client/dist (not deployed anywhere)
 ```
 
-To add ChatGPT art: download the PNGs from the Drive folder "03 ART INBOX — Milestone B", then run `python3 tools/import_art.py <download-folder> --report report.md`. It checks names against the brief, normalizes sizes and anchors, and writes the game copies to `apps/client/public/assets`.
+To add ChatGPT art: download the PNGs from the Drive folder "03 ART INBOX — Milestone B", then run `python3 tools/import_art.py <download-folder> --report report.md`. It checks names against the brief, normalizes sizes and anchors, writes the game copies to `apps/client/public/assets`, and stores them as WebP (`tools/shrink_art.py`). `npm run assets` lists them in `apps/client/src/art.generated.json`, which is built into the game.
 
 To try it on a phone on the same Wi-Fi: `npm run dev -- --host`, then open the network URL and turn the phone sideways.
 
@@ -30,7 +30,9 @@ packages/content   Data definitions: rooms, furniture, residents, starter layout
 apps/client        Phaser 4 room renderer plus DOM interface (left tab rail, top bar, right panel).
   src/game         Room scene, layout maths, resident behaviour, placeholder art.
   src/ui           Rail, top bar, build tray and context panel.
-  src/save         Save interface. Local browser save now; server save in Milestone D.
+  src/sound        Music, sound effects and friends' voices, made with Web Audio.
+  src/save         Browser save (with spare copies) and cloud save.
+  public/sw.js     Keeps the game on the phone for quick starts and offline play.
 ```
 
 Every change to the game is a command (`place`, `move`, `flip`, `store`) with a unique id, applied by

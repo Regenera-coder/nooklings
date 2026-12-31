@@ -127,7 +127,7 @@ const arcadeGames: ArcadeGameDef[] = [
     howTo: 'Water the sprouts, pick the flowers when they bloom, and pull the weeds.',
     prizes: prizes('garden', 'flower_cart', 'trellis_arch', 'bumblebee', [25, 50, 75]) },
   { id: 'glyph', name: 'Glyph Garden', host: 'patcha', unlockLevel: 5, seconds: 60, maxScore: 120, pointsPerRibbon: 20,
-    howTo: 'Look at the pattern on the scroll and pick the symbol that comes next.',
+    howTo: 'Look at the pattern on the scroll and pick the symbol that is missing.',
     prizes: prizes('glyph', 'stone_tablet', 'glyph_banner', 'tiny_tortoise', [30, 60, 90]) },
   { id: 'lantern', name: 'Lantern Lights', host: 'glim', unlockLevel: 5, seconds: 60, maxScore: 100, pointsPerRibbon: 12,
     howTo: 'Watch the lanterns glow, then tap them in the same order.',

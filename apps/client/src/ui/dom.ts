@@ -61,6 +61,13 @@ export function tagChips(tags: Record<string, number>): HTMLElement {
   return wrap;
 }
 
+/** The moods a piece of decor brings, small enough for a card: "Dreamy 2". Ones being looked for stand out. */
+export function moodChips(tags: Record<string, number>, wanted: readonly string[] = []): HTMLElement {
+  const wrap = el('span', 'moods');
+  for (const [k, v] of Object.entries(tags)) wrap.append(el('span', `mood${wanted.includes(k) ? ' wanted' : ''}`, `${k} ${v}`));
+  return wrap;
+}
+
 export function bondHearts(level: number): HTMLElement {
   const wrap = el('span', 'bond');
   for (let i = 1; i <= 5; i++) wrap.append(el('span', i <= level ? '' : 'off', '♥'));
@@ -98,14 +105,14 @@ export function cardArt(key: string): HTMLElement | null {
  * A price as chips, each marked against what the player has: a chip turns red only for a currency they are short of.
  * Returns the chips and whether the whole price is affordable.
  */
-export function priceChips(cost: Cost, wallet: Partial<Record<Currency, number>>): HTMLElement[] {
+export function priceChips(cost: Cost, wallet: Partial<Record<Currency, number>>, showHave = false): HTMLElement[] {
   const out: HTMLElement[] = [];
   for (const [k, v] of Object.entries(cost) as Array<[Currency, number | undefined]>) {
     if (!v) continue;
     const short = (wallet[k] ?? 0) < v;
     const chip = el('span', `price${short ? ' short' : ''}`);
     const name = CURRENCY[k].name;
-    chip.append(icon(k), document.createTextNode(` ${v} ${v === 1 && name.endsWith('s') ? name.slice(0, -1) : name}`));
+    chip.append(icon(k), document.createTextNode(` ${showHave && short ? `${wallet[k] ?? 0}/` : ''}${v} ${v === 1 && name.endsWith('s') ? name.slice(0, -1) : name}`));
     if (short) chip.title = `You have ${wallet[k] ?? 0}`;
     out.push(chip);
   }

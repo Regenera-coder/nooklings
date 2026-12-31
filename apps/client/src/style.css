@@ -954,3 +954,102 @@ img.silhouette, .ncard.missing img.silhouette { filter: brightness(0) opacity(0.
 .stitch-dot.far { opacity: 0; }
 .stitch-done { transform-origin: 50% 50%; }
 .kitchen-card li.later { opacity: .55; }
+
+/* ---------- Settings, and Build storage with pictures (0.19) ---------- */
+#fs-btn[hidden] { display: none; }
+#set-btn { font-size: 19px; }
+#settings { position: absolute; right: 8px; top: 2px; z-index: 32; width: min(300px, calc(100% - 16px)); max-height: calc(100% - 8px); overflow-y: auto; touch-action: pan-y;
+  background: var(--panel); color: var(--panel-ink); border-radius: 16px; padding: 10px 12px; box-shadow: 0 8px 24px #0007; }
+#settings[hidden] { display: none; }
+#settings h3 { margin: 0 0 2px; font-size: 14px; }
+.set-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px dashed #e6d3c0; }
+.set-row .grow { flex: 1; min-width: 0; }
+.set-row b { font-size: 13px; }
+.set-row p { margin: 0; font-size: 11px; color: var(--panel-soft); line-height: 1.25; }
+.set-row .btn { min-width: 60px; min-height: 40px; }
+#app:has(#panel:not([hidden])) #set-btn { display: none; }
+.chip.pic { position: relative; align-items: center; text-align: center; padding: 4px 4px 5px; gap: 2px; justify-content: flex-end; }
+.chip-pic { width: 100%; height: 46px; object-fit: contain; }
+.chip.pic .nm { font-size: 11px; line-height: 1.1; overflow-wrap: anywhere; }
+.chip.pic .n { position: absolute; right: 4px; top: 3px; background: #f6e9d9; color: var(--panel-ink); border-radius: 8px; padding: 0 5px; font-weight: 700; }
+
+/* A slimmer Ready list, so more of the room shows (0.19) */
+#ready { width: 204px; padding: 2px 6px 5px 8px; }
+#ready.folded .ready-bar { padding-right: 6px; }
+.ready-h { min-height: 42px; padding: 0 2px; }
+.ready-row { gap: 6px; font-size: 12px; min-height: 42px; }
+.ready-row .reward { font-size: 10.5px; padding: 1px 5px; }
+.ready-row .btn { min-width: 62px; padding: 0 8px; }
+.ready-ico { width: 26px; height: 26px; }
+/* Big moments */
+.party { grid-template-columns: 132px 1fr; width: min(460px, 94%); max-height: 100%; overflow-y: auto; }
+.party-art { position: relative; width: 132px; height: 132px; display: grid; place-items: center; }
+.reveal-card .party-burst { position: absolute; inset: -14px; width: calc(100% + 28px); height: calc(100% + 28px); max-width: none; background: none; opacity: .75; animation: party-turn 18s linear infinite; }
+.reveal-card .party-pic { position: relative; width: 116px; height: 116px; background: none; animation: party-in .6s cubic-bezier(.3, 1.6, .5, 1); }
+.party h2 { font-size: 20px; color: var(--plum); }
+.party p { font-size: 12.5px; }
+.party-guests { display: flex; align-items: center; gap: 6px; }
+.reveal-card .party-guests img { width: 34px; height: 34px; border-radius: 50%; }
+@keyframes party-turn { to { transform: rotate(360deg); } }
+@keyframes party-in { from { transform: scale(.3); opacity: 0; } to { transform: none; opacity: 1; } }
+body.reduce-motion .party-burst, body.reduce-motion .party-pic { animation: none; }
+@media (prefers-reduced-motion: reduce) { .party-burst, .party-pic { animation: none; } }
+
+/* ---------- Playtest fixes (0.19) ---------- */
+/* A dot on a tab inside a page: this is where the waiting thing is. */
+.filter { position: relative; }
+.filter .dot { position: absolute; top: 2px; right: 4px; width: 9px; height: 9px; border-radius: 50%; background: #ffd27a; box-shadow: 0 0 0 2px var(--bg); }
+/* Buttons that cannot be used right now look it. */
+.act:disabled, .home-act:disabled { opacity: .5; filter: grayscale(.4); cursor: default; }
+/* While placing furniture the Research button would only be in the way. */
+body.building #research-btn { display: none; }
+/* Hide and Seek is played over the room: nothing else on it. */
+#app:has(> .arcade.see-room:not([hidden])) :is(#ready, #home-actions, #room-tabs, #panel) { visibility: hidden; }
+/* What mood a piece of decor brings. */
+.moods { display: flex; flex-wrap: wrap; justify-content: center; gap: 3px; }
+.mood { font-size: 10px; line-height: 1.35; background: #f2b5c43d; color: #6b3a50; border-radius: 6px; padding: 0 5px; white-space: nowrap; }
+.mood.wanted { background: #ffd27a; color: #4a2333; font-weight: 700; }
+.shop-card.locked .moods { opacity: .75; }
+.mood-note { display: flex; align-items: center; gap: 10px; }
+.chip.pic .moods { gap: 2px; }
+.chip.pic .mood { font-size: 9.5px; padding: 0 3px; }
+.link { border: 0; background: none; padding: 6px 4px; margin: -6px 0; color: #9c2f62; font-weight: 700; font-size: 12px; text-decoration: underline; }
+.task-far { margin-left: 8px; font-size: 11px; background: #f6e9d9; border-radius: 8px; padding: 1px 7px; vertical-align: 1px; }
+#ready .ready-task { border-top: 0; border-bottom: 1px dashed #e6d3c0; font-weight: 700; }
+#ready.only-task .ready-task { border-bottom: 0; }
+.new-tag { position: absolute; left: 5px; top: 5px; background: #ffd27a; color: #3b2a40; font-size: 10px; font-weight: 800; border-radius: 8px; padding: 1px 7px; }
+.gift-ask { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; background: #f3dfbd; z-index: 1; padding-bottom: 4px; }
+.gift-ask .grow { flex: 1; }
+.swap-who { display: flex; gap: 8px; justify-content: center; margin: 8px 0; }
+.swap-face { border: 2px solid #e6c49a; border-radius: 14px; background: #fffaf0; color: var(--panel-ink); padding: 4px; width: 76px; display: flex; flex-direction: column; align-items: center; font-size: 12px; font-weight: 700; }
+.swap-face img { width: 60px; height: 60px; object-fit: contain; }
+.profile-art { position: relative; }
+.profile-foot { display: flex; align-items: center; justify-content: center; gap: 4px; width: 100%; }
+.profile-foot .about-btn { padding: 0 8px; min-width: 0; }
+.profile-foot .leaf { min-width: 40px; width: 40px; min-height: 40px; padding: 0; font-size: 20px; }
+.cheer { animation: cheer .7s ease-in-out 2; transform-origin: 50% 96%; }
+@keyframes cheer { 0%, 100% { transform: none; } 30% { transform: scale(1.05, .95); } 60% { transform: translateY(-6%) scale(.98, 1.04); } }
+.profile-art .cheer-heart { position: absolute; left: 58%; top: 16%; width: 34px; height: 34px; animation: cheer-heart 1.4s ease-out forwards; }
+@keyframes cheer-heart { from { opacity: 0; transform: translateY(14px) scale(.5); } 25% { opacity: 1; } to { opacity: 0; transform: translateY(-26px) scale(1.1); } }
+body.reduce-motion .cheer { animation: none; }
+@media (prefers-reduced-motion: reduce) { .cheer { animation: none; } }
+.milestone .muted { color: var(--panel-soft); }
+/* Arcade */
+.ar-res-actions.waiting { visibility: hidden; }
+.ar-prizes-won { font-weight: 700; color: #a8742a; }
+.ar-intro .ar-slot-name { font-size: 9px; line-height: 1; bottom: 9%; top: 67%; left: 7%; right: 7%; }
+@media (max-height: 340px) {
+  .ar-intro .ar-slot { max-height: 25vh; max-width: calc(25vh * 245 / 256); }
+  .ar-intro-side { gap: 4px; justify-content: flex-start; }
+  .ar-intro .ar-bubble p { font-size: 11.5px; line-height: 1.2; }
+  .ar-intro .ar-talk-face { width: 44px; }
+  .ar-intro .ar-play { min-height: 40px; }
+}
+@media (max-width: 700px) { .ar-card .ar-best { display: none; } .ar-prizes-won { margin-left: auto; } }
+/* Costumes: picture beside the words, so the Buy button is on screen without scrolling. */
+.costume-card { display: grid; grid-template-columns: 74px minmax(0, 1fr); grid-auto-rows: min-content; column-gap: 8px; text-align: left; align-content: start; align-items: center; justify-items: start; }
+.costume-card .costume-art { grid-row: 1 / span 4; width: 74px; height: 88px; align-self: start; }
+.costume-card > :not(.costume-art) { grid-column: 2; }
+.costume-card > :is(.btn, .wearing, .hint) { grid-column: 1 / -1; }
+.costume-card .costume-desc { -webkit-line-clamp: 4; }
+.costume-grid { grid-template-columns: repeat(auto-fill, minmax(208px, 1fr)); }

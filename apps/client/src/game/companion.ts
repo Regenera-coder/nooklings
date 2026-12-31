@@ -1,4 +1,5 @@
 import * as Phaser from 'phaser';
+import { gentleMotion } from '../ui/prefs';
 import type { Resident } from './resident';
 
 /** Companions that fly: they hover at shoulder height and float instead of stepping. */
@@ -25,10 +26,13 @@ export class Companion {
     private readonly scene: Phaser.Scene,
     readonly id: string,
     readonly residentId: string,
-    private readonly reducedMotion: boolean,
   ) {
     this.flyer = FLYERS.has(id);
-    this.sprite = scene.add.image(0, 0, this.key('idle')).setOrigin(0.5, 0.96).setVisible(false);
+    this.sprite = scene.add.image(0, 0, '__WHITE').setOrigin(0.5, 0.96).setVisible(false);
+  }
+
+  private get reducedMotion(): boolean {
+    return gentleMotion();
   }
 
   private key(pose: 'idle' | 'walk'): string {

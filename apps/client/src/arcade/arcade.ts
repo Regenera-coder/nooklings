@@ -16,7 +16,8 @@ import type { RoomScene } from '../game/RoomScene';
 import { portraitUrl } from '../portraits';
 import type { CommandInput } from '../store';
 import { art, Clock, el, LEVELS, sparkle, type GameContext, type GameFactory, type Level, type RunningGame } from './engine';
-import { prefs, setPrefs } from '../ui/prefs';
+import { sound } from '../sound/sound';
+import { gentleMotion, prefs, setPrefs } from '../ui/prefs';
 import { buttonCatch } from './games/buttonCatch';
 import { garden } from './games/garden';
 import { glyph } from './games/glyph';
@@ -58,7 +59,12 @@ type Won = Extract<GameEvent, { type: 'prize_won' }>;
  */
 export class Arcade {
   private readonly root: HTMLElement;
-  private readonly reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  private get reduced(): boolean {
+    return gentleMotion();
+  }
+
+  /** A prize about to be shown. */
+  private revealTimer = 0;
   private clock: Clock | null = null;
   private running: RunningGame | null = null;
 
@@ -138,7 +144,7 @@ export class Arcade {
       const pips = el('span', 'ar-pips');
       pips.setAttribute('aria-label', `Plays left today ${left}/${this.content.arcade.playsPerDay}`);
       for (let i = 0; i < this.content.arcade.playsPerDay; i++) pips.append(el('i', i < left ? 'on' : ''));
-      meta.append(pips, el('span', 'ar-left', unlocked ? (left > 0 ? `${left} left` : 'Done today') : ''), el('span', 'ar-best', `Best ${s.arcade.best[id] ?? 0}`));
+      meta.append(pips, el('span', 'ar-left', unlocked ? (left > 0 ? `${left} left` : 'Done today') : ''), el('span', 'ar-prizes-won', unlocked ? `★ ${won}/3` : ''), el('span', 'ar-best', `Best ${s.arcade.best[id] ?? 0}`));
       card.append(pic, el('span', `ar-name${g.name.length > 16 ? ' long' : ''}`, g.name), meta);
       card.setAttribute('aria-label', `${g.name}. ${unlocked ? `Plays left today ${left} of ${this.content.arcade.playsPerDay}. Best ${s.arcade.best[id] ?? 0}. Prizes ${won} of 3.` : `Unlocks at Home Level ${g.unlockLevel}.`}`);
       card.addEventListener('click', () => this.openIntro(id));
@@ -153,6 +159,9 @@ export class Arcade {
     this.root.className = `arcade ${cls}`;
     this.root.replaceChildren();
     this.root.hidden = false;
+    sound.setOver('arcade');
+    // Hide and Seek is played over the room; every other screen covers it.
+    this.h.getScene()?.setShown(cls.includes('see-room'));
     return this.root;
   }
 
@@ -160,6 +169,7 @@ export class Arcade {
     this.stopRound();
     this.root.hidden = true;
     this.root.replaceChildren();
+    sound.setOver(null);
     this.h.onClosed();
   }
 
@@ -188,7 +198,7 @@ export class Arcade {
     // What a score is worth, in plain numbers.
     const perButton = this.content.arcade.buttonsPerPoint;
     const pointsPerButton = perButton > 0 ? Math.round(1 / perButton) : 0;
-    const worth = [`1 Ribbon for every ${g.pointsPerRibbon} points`];
+    const worth = [`1 Ribbon for every ${g.pointsPerRibbon} points (up to ${this.content.arcade.maxRibbonsPerGame} a round)`];
     if (pointsPerButton) worth.push(`1 Button for every ${pointsPerButton === 1 ? 'point' : `${pointsPerButton} points`}`);
     bubble.append(el('p', 'ar-worth', `Rewards: ${worth.join(' · ')}.`));
     talk.append(bubble);
@@ -249,6 +259,7 @@ export class Arcade {
   // ---------- a round ----------
 
   private stopRound(): void {
+    window.clearTimeout(this.revealTimer);
     this.running?.destroy?.();
     this.running = null;
     this.clock?.stop();
@@ -285,6 +296,9 @@ export class Arcade {
     let raw = 0;
     let score = 0;
     let ended = false;
+    let streak = 0;
+    let lastGood = -1e9;
+    let shownTime = g.seconds;
     const ctx: GameContext = {
       level,
       tune: (values) => values[level],
@@ -299,6 +313,13 @@ export class Arcade {
       },
       addScore: (points, at) => {
         if (ended || points === 0) return;
+        if (points > 0) {
+          // Good moves close together climb the scale.
+          const t = clock.now();
+          streak = t - lastGood < 1500 ? streak + 1 : 0;
+          lastGood = t;
+          sound.play('good', streak);
+        }
         const before = score;
         raw = Math.max(0, Math.min(g.maxScore, raw + points * (points > 0 ? mult : 1)));
         score = Math.floor(raw);
@@ -328,12 +349,19 @@ export class Arcade {
     const finish = () => {
       if (ended) return;
       ended = true;
+      document.removeEventListener('visibilitychange', onHidden);
       const final = score;
       this.stopRound();
       if (id === 'hide') this.h.leaveRoomAfterHide();
       const res = this.h.dispatch({ type: 'play_arcade', gameId: id, score: final, at: Date.now() });
       this.showResults(id, final, res.ok ? res.events : [], res.ok ? null : this.h.errorText(res.error));
     };
+
+    // A phone call or a look at another app pauses the round by itself.
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') pause.click();
+    };
+    document.addEventListener('visibilitychange', onHidden);
 
     pause.addEventListener('click', () => {
       if (ended || clock.isPaused) return;
@@ -364,8 +392,11 @@ export class Arcade {
       const t = Math.ceil(ctx.timeLeft());
       timeEl.textContent = String(t);
       mid.classList.toggle('low', t <= 5);
+      if (t !== shownTime && t > 0 && t <= 5) sound.play('tick');
+      shownTime = t;
       if (t <= 0) finish();
     });
+    sound.play('start');
     this.running = GAMES[id](ctx);
     // A game that ends on its own before the countdown (no furniture to hide behind, etc.).
     if (ended) this.running?.destroy?.();
@@ -379,6 +410,7 @@ export class Arcade {
     const done = events.find((e): e is Extract<GameEvent, { type: 'arcade_done' }> => e.type === 'arcade_done');
     const won = events.filter((e): e is Won => e.type === 'prize_won');
     const root = this.show('ar-results');
+    sound.play(won.length || done?.newBest ? 'best' : 'finish');
     const card = el('div', 'ar-res-card');
     card.append(el('h2', 'ar-banner', score >= (g.prizes[0]?.score ?? 0) ? 'Wonderful!' : 'Well played!'));
     const body = el('div', 'ar-res-body');
@@ -450,7 +482,9 @@ export class Arcade {
         const r = right.getBoundingClientRect();
         sparkle(root, { x: r.left + r.width / 2, y: r.top + r.height / 3 }, 160, false);
       }
-      window.setTimeout(() => this.reveal(won, id), this.reduced ? 300 : 1100);
+      // The buttons wait for the prize: starting the next round first used to run its clock behind the reveal.
+      actions.classList.add('waiting');
+      this.revealTimer = window.setTimeout(() => { actions.classList.remove('waiting'); this.reveal(won, id); }, this.reduced ? 300 : 1100);
     }
   }
 
@@ -460,6 +494,8 @@ export class Arcade {
     if (!e) return;
     const p: ArcadePrize = { kind: e.kind, id: e.id, score: 0 };
     const layer = el('div', 'ar-reveal');
+    sound.play('reveal_rare');
+    sound.buzz(20);
     const title = el('h2', 'ar-banner', this.prizeName(p));
     const stage = el('div', 'ar-reveal-stage');
     stage.append(art('ui_star_burst', 'ar-reveal-burst'), this.prizeArt(p, 'ar-reveal-art'));

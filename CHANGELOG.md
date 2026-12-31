@@ -2,6 +2,45 @@
 
 Labels: **Implemented** (in the code and tested) · **Placeholder** (works, but stands in for final content) · **Planned** (not built).
 
+## 0.19.0 — Sound, livelier rooms, quick start, safer saves (31 Dec 2026)
+
+### Faster and lighter
+- **Opens in seconds.** The first visit downloaded about 110 MB of pictures behind a blank screen. Art is now WebP (120 MB → 27 MB in all) and a room loads only what it needs, about 2 MB, behind an opening screen with a progress bar. Pictures held in memory drop from about 455 MB to about 40 MB for one room (about 80 MB after visiting all five).
+- **Plays offline.** After the first visit the game is kept on the phone (`public/sw.js`). The page itself still comes from the network whenever there is one, so updates and the owner-only sign-in work as before. Cloud save is never cached. If the game's code cannot be fetched it says so and tries again by itself.
+- Friends are drawn with mipmaps (smooth instead of grainy), about 60 frames a second at most, and the room rests while another page covers it.
+
+### Sound (new; the game was silent)
+- Original music-box tunes for home, outdoors and the Arcade, slower and softer at night. Soft effects for everything that happens, and a small voice for each of the twenty friends. All made with Web Audio in `src/sound/`, nothing to download.
+- **Settings** (the gear in the top bar): Music, Sounds, Day and night, Gentle motion. Gentle motion moved there from the bottom of Tasks, and now also calms the friends and the Arcade, which it never did.
+
+### Livelier rooms
+- Friends visit each other for a chat, admire decor they love, breathe, bounce when tapped and sleep more at night.
+- Now and then a friend shows a heart: **tap them to play straight away**, without opening the panel.
+- Rooms follow the phone's clock: morning gold, clear day, amber evening, blue night with glowing lamps and ovens, and fireflies outdoors. Plain light while building.
+- A new Home Level, a new friend, a new look and a finished series each get their own card instead of a line of text. "Say hello" shows the new friend walking in.
+
+### Easier to play
+- Home: a slimmer Ready list; Collect all gives one total and leaves nothing behind; new players see their current task. The friend panel has Give a Treat and Next ›, which goes through every friend at home.
+- Shop and storage show each piece's moods, and storage has pictures. **Find decor** on invitations and on friends who need something puts matching pieces first.
+- Friend pages: ‹ › to leaf through friends, a cheer when you play. **Friends can swap rooms** (new command `swap_residents`); with all twenty home nobody could move before.
+- Tasks say when they are done and how far along they are; "Say hello" opens the right page; new friends are marked in the Book.
+- Messages take turns instead of wiping each other out. Arcade rounds pause by themselves when the phone is put away, and the hub shows prizes won.
+
+### Fixed
+- **Saves:** a save that could not be read was replaced by an empty home, on the phone and then in the cloud. It is now put aside untouched, the last good copy is used, and cloud save checks before sending anything. Two open pages no longer overwrite each other. Changes made while the server is unreachable are remembered. A full phone gives a warning. A phone recognises its own upload if the game was closed before the answer came back, instead of asking which save to keep.
+- **Mischi could be lost for good** by opening a Furniture Parcel first (about 1 in 11 simulated players who did). The first friend stays guaranteed until she is home; anyone already stuck gets one Wish Stamp.
+- A phone clock that had been ahead no longer blocks gathering, trips, baking, plants and plays.
+- Room taps stopping after a press on another page; the friend panel opening by itself; the friend behind being picked instead of the one in front.
+- Garden: lists jumping to the top every second (which could give a plant to the wrong friend); no way out of "Give to".
+- Build: Done threw away the piece being placed. Hide and Seek was played under the Home buttons. The next Arcade round could start behind a prize.
+- Pictures that failed to download are asked for again. A succulent on show could stay missing when two parts of the game asked for its picture at once.
+- Hide and Seek tap areas were up to 30 pixels off the furniture when it was opened from Explore.
+- Collect all welcomes friends back before collecting gifts, so they leave one too.
+- Three Teatime tasks paid Wish Stamps that could no longer be used: they pay 3 Ribbons now.
+- Disabled buttons look disabled, dots show on the tab that has something waiting, and the Arcade says "up to 5 Ribbons a round".
+
+Save version unchanged (14).
+
 ## 0.18.0 — Arcade: difficulty and fresh rounds (18 Nov 2026)
 
 Owner: the Arcade felt too easy, every round played the same, and Spot the Difference always had the same changes.

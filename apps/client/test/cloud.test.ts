@@ -202,4 +202,60 @@ describe('cloud save', () => {
     expect(w.remote!.data).toBe(A);
     expect(w.local).toBe(B);
   });
+
+  it('does not send an empty home up when this device lost its save: the cloud save comes down', async () => {
+    const w = world({ remote: { rev: 4, savedAt: 9, data: B }, local: '{"version":7,"hearts":0}', fresh: true, session: linked(4) });
+    await w.sync.init(true);
+    expect(w.puts).toBe(0);
+    expect(w.applied).toEqual([B]);
+    expect(w.sync.status).toBe('synced');
+  });
+
+  it('remembers changes made while the server could not be reached at start-up', async () => {
+    const w = world({ remote: { rev: 5, savedAt: 9, data: B }, local: A, session: linked(4) });
+    w.online = false;
+    await w.sync.init();
+    expect(w.sync.status).toBe('off');
+    w.local = '{"version":7,"hearts":44}';
+    w.sync.localChanged();
+    w.online = true;
+    await w.sync.init();
+    expect(w.sync.status).toBe('conflict');
+    expect(w.applied).toEqual([]);
+  });
+
+  it('ignores a cloud answer older than what this device already sent', async () => {
+    const w = world({ remote: { rev: 3, savedAt: 9, data: A }, local: B, session: linked(4) });
+    await w.sync.init();
+    expect(w.applied).toEqual([]);
+    expect(w.puts).toBe(0);
+    expect(w.sync.status).toBe('synced');
+  });
+
+  it("asks before touching another person's cloud save when a different account signs in", async () => {
+    const w = world({ remote: { rev: 5, savedAt: 9, data: B }, local: A, session: { ...linked(5), token: '', account: 'someone-else' } });
+    await w.sync.init();
+    await w.sync.signIn('c');
+    expect(w.sync.status).toBe('conflict');
+    expect(w.puts).toBe(0);
+  });
+
+  it('recognises its own upload when the game was closed before the answer came back', async () => {
+    const w = world({ local: A });
+    await w.sync.init();
+    await w.sync.signIn('c');
+    // The upload of B reaches the server, but this device never hears about it.
+    w.local = B;
+    w.sync.localChanged();
+    await w.sync.flush();
+    const session = JSON.parse(w.store.get('nooklings.cloud')!);
+    const again = world({ remote: w.remote, local: '{"version":7,"hearts":95}', session: { ...session, rev: session.rev - 1, dirty: true } });
+    await again.sync.init();
+    expect(again.sync.status).toBe('synced');
+    expect(again.remote!.data).toBe('{"version":7,"hearts":95}');
+    // The same situation with someone else's save in the cloud is still a question for the player.
+    const other = world({ remote: { rev: session.rev, savedAt: 9, data: '{"version":7,"hearts":70}' }, local: A, session: { ...session, rev: session.rev - 1, dirty: true } });
+    await other.sync.init();
+    expect(other.sync.status).toBe('conflict');
+  });
 });

@@ -10,6 +10,20 @@
     <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>Momolumi: Little Worlds</title>
+    <style>
+      /* Opening screen: shown at once, before the game itself has downloaded. */
+      #opening { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+        background: radial-gradient(ellipse at 50% 38%, #553a5c, #2b2130 72%); color: #fff7ec; font-family: ui-rounded, "Nunito", "Segoe UI", system-ui, sans-serif;
+        transition: opacity .5s ease; }
+      #opening.done { opacity: 0; pointer-events: none; }
+      #opening img { width: min(30vh, 128px); height: auto; border-radius: 22%; box-shadow: 0 6px 22px #0006; }
+      #opening b { font-size: 22px; letter-spacing: .01em; }
+      #opening span { font-size: 13px; color: #e2cfe0; margin-top: -8px; }
+      #opening div { width: 170px; height: 8px; border-radius: 5px; background: #ffffff22; overflow: hidden; }
+      #opening button { width: auto; height: 44px; padding: 0 22px; border-radius: 22px; border: 2px dashed #f2c46b; background: #5e2244; color: #fff4e2; font: inherit; font-weight: 700; }
+      #opening button[hidden] { display: none; }
+      #opening i { display: block; width: 6%; height: 100%; border-radius: 5px; background: #f2b5c4; transition: width .25s ease; }
+    </style>
   </head>
   <body>
     <div id="app">
@@ -33,6 +47,7 @@
             <span class="res" title="Ribbons"><span class="res-ico" data-icon="ribbon">🎀</span><b id="res-ribbons">0</b></span>
           </div>
           <div id="top-actions">
+            <button id="set-btn" class="pill icon" aria-label="Settings: music, sounds and motion">⚙&#xFE0E;</button>
             <button id="fs-btn" class="pill icon" aria-label="Full screen">⤢</button>
           </div>
         </header>
@@ -47,11 +62,34 @@
           <section id="page" hidden></section>
           <div id="reveal" hidden></div>
           <div id="materials" hidden></div>
+          <div id="settings" hidden></div>
           <div id="toast" role="status" aria-live="polite"></div>
         </div>
       </main>
       <aside id="panel" aria-live="polite" hidden></aside>
     </div>
+    <div id="opening" role="status" aria-label="Momolumi is opening">
+      <img src="/icon-192.png" alt="" />
+      <b>Momolumi</b><span>Little Worlds</span>
+      <div><i id="opening-bar"></i></div>
+      <button id="opening-again" hidden>Try again</button>
+    </div>
+    <script>
+      // If the game's own code cannot be fetched (the connection dropped, or an update is just going live), say so and
+      // try again by itself a few times instead of sitting on an empty bar.
+      window.addEventListener('error', function (e) {
+        if (!e.target || e.target.tagName !== 'SCRIPT') return;
+        var again = document.getElementById('opening-again');
+        if (!again || !again.hidden) return;
+        document.querySelector('#opening span').textContent = 'Could not connect. Trying again…';
+        again.hidden = false;
+        again.onclick = function () { location.reload(); };
+        var tries = 0;
+        try { tries = Number(sessionStorage.getItem('momolumi.tries')) || 0; sessionStorage.setItem('momolumi.tries', String(tries + 1)); } catch (err) { tries = 9; }
+        if (tries < 5) setTimeout(function () { location.reload(); }, 3000 + tries * 3000);
+        else document.querySelector('#opening span').textContent = 'Could not connect. Check your connection, then try again.';
+      }, true);
+    </script>
     <div id="rotate">
       <div class="rotate-card">
         <div class="rotate-phone"></div>

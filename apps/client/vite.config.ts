@@ -8,5 +8,9 @@ export default defineConfig({
       '@nooklings/content': fileURLToPath(new URL('../../packages/content/src/index.ts', import.meta.url)),
     },
   },
-  build: { chunkSizeWarningLimit: 2000 },
+  build: {
+    chunkSizeWarningLimit: 2000,
+    // The game engine rarely changes: in a file of its own it is not downloaded again with every update.
+    rollupOptions: { output: { manualChunks: { phaser: ['phaser'] } } },
+  },
 });

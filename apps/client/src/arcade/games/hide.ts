@@ -30,27 +30,39 @@ export const hide: GameFactory = (ctx) => {
   scene.setHiding(true);
 
   const canvas = scene.canvasElement;
-  const cRect = canvas.getBoundingClientRect();
-  const fRect = field.getBoundingClientRect();
-  const sx = cRect.width / Math.max(1, canvas.width);
-  const sy = cRect.height / Math.max(1, canvas.height);
   const spots: Spot[] = scene.hidingSpots().map((b) => {
     const node = el('button', 'hide-spot');
-    // Furniture bounds are in canvas pixels; line them up with the field in CSS pixels.
-    const x0 = cRect.left - fRect.left + b.x0 * sx;
-    const y0 = cRect.top - fRect.top + b.y0 * sy;
-    const w = Math.max(44, (b.x1 - b.x0) * sx);
-    const h = Math.max(44, (b.y1 - b.y0) * sy);
-    node.style.left = `${x0 + ((b.x1 - b.x0) * sx - w) / 2}px`;
-    node.style.top = `${y0 + ((b.y1 - b.y0) * sy - h) / 2}px`;
-    node.style.width = `${w}px`;
-    node.style.height = `${h}px`;
     node.setAttribute('aria-label', content.furniture[b.defId]?.name ?? 'Furniture');
     field.append(node);
     const spot: Spot = { uid: b.uid, node, hider: null };
     node.addEventListener('click', () => look(spot));
     return spot;
   });
+  // Furniture bounds are in canvas pixels; line them up with the field in CSS pixels. The room can still be settling
+  // when the round starts (coming from another page) or change size during it, so look again now and then.
+  let fitted = '';
+  const fit = () => {
+    const c = canvas.getBoundingClientRect();
+    const f = field.getBoundingClientRect();
+    const bounds = scene.hidingSpots();
+    const now = [c.left, c.top, c.width, c.height, f.left, f.top, canvas.width, bounds[0]?.x0, bounds[0]?.y0].join();
+    if (now === fitted) return;
+    fitted = now;
+    const sx = c.width / Math.max(1, canvas.width);
+    const sy = c.height / Math.max(1, canvas.height);
+    for (const b of bounds) {
+      const node = spots.find((s) => s.uid === b.uid)?.node;
+      if (!node) continue;
+      const w = Math.max(44, (b.x1 - b.x0) * sx);
+      const h = Math.max(44, (b.y1 - b.y0) * sy);
+      node.style.left = `${c.left - f.left + b.x0 * sx + ((b.x1 - b.x0) * sx - w) / 2}px`;
+      node.style.top = `${c.top - f.top + b.y0 * sy + ((b.y1 - b.y0) * sy - h) / 2}px`;
+      node.style.width = `${w}px`;
+      node.style.height = `${h}px`;
+    }
+  };
+  fit();
+  clock.every(150, fit);
 
   if (spots.length === 0) {
     ctx.say('Place some furniture first so everyone has somewhere to hide!');

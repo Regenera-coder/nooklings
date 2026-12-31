@@ -1,12 +1,13 @@
 import * as Phaser from 'phaser';
 import { content as releasedSeries1, contentWithSeries2, LIVING_ROOM_ID } from '@nooklings/content';
-import { loadManifest } from './assets';
 import { RoomScene, type SceneCallbacks } from './game/RoomScene';
 import { deserialize, levelFor } from '@nooklings/core';
+import { allArtUrls } from './assets';
 import { CloudSync } from './save/cloud';
 import { cloudCard } from './save/cloudCard';
 import { LocalSaveStore, WatchedSaveStore } from './save/saveStore';
-import { GameStore } from './store';
+import { sound } from './sound/sound';
+import { GameStore, isFreshGame } from './store';
 import { GameUI } from './ui/ui';
 import './style.css';
 
@@ -24,9 +25,10 @@ void releasedSeries1;
 const content = { ...baseContent, rules: { ...baseContent.rules, dayOffsetMs: -new Date().getTimezoneOffset() * 60_000 } };
 
 async function start(): Promise<void> {
-  await loadManifest();
-  const saves = new WatchedSaveStore(new LocalSaveStore());
-  const store = new GameStore(content, saves);
+  const local = new LocalSaveStore();
+  const saves = new WatchedSaveStore(local);
+  const store = new GameStore(content, saves, local);
+  sound.install();
   const stage = document.getElementById('stage')!;
   let scene: RoomScene | null = null;
 
@@ -40,8 +42,13 @@ async function start(): Promise<void> {
       height: Math.round((stage.clientHeight || 320) * pixelRatio()),
       zoom: 1 / pixelRatio(),
     },
-    input: { activePointers: 2 },
-    render: { antialias: true },
+    // Listen on the room itself, not the whole window: a press on another page that ended on a redrawn button used to
+    // leave a finger 'down' for good, and the room stopped answering taps.
+    input: { activePointers: 2, windowEvents: false },
+    // Friends are drawn at about a third of their picture's size: mipmaps keep them smooth instead of grainy.
+    render: { antialias: true, mipmapFilter: 'LINEAR_MIPMAP_LINEAR' },
+    // About 60 frames a second is plenty for a cosy room, and kinder to the battery on 120 Hz phones.
+    fps: { limit: 72 },
     banner: false,
   });
 
@@ -64,11 +71,17 @@ async function start(): Promise<void> {
   const callbacks: SceneCallbacks = {
     onSelection: (sel) => ui.onSelection(sel),
     onPending: (edit) => ui.onPending(edit),
-    onError: (msg) => ui.toast(msg),
+    onError: (msg) => { ui.toast(msg); sound.play('no'); },
+    onPlay: (id) => ui.playWith(id),
+    onProgress: (share) => showProgress(share),
   };
+  local.onTrouble = () => ui.toast('This phone has no room left to save the game. Free up some storage so you do not lose progress.', 8000, 'now');
+  // It may have been full from the start, before anyone was listening.
+  if (local.inTrouble) window.setTimeout(() => local.onTrouble?.(), 2500);
   game.scene.add('room', RoomScene, true, { store, roomId: LIVING_ROOM_ID, callbacks });
   game.events.once(Phaser.Core.Events.READY, () => {
     scene = game.scene.getScene('room') as RoomScene;
+    ui.restRoom(); // the player may have come back to another page
   });
   store.subscribe((_state, events) => ui.onStateChanged(events));
 
@@ -83,13 +96,12 @@ async function start(): Promise<void> {
   };
   const cloud = new CloudSync({
     fetch: (input, init) => fetch(input, init),
-    storage: window.localStorage,
+    storage: safeStorage(),
     getLocal: () => store.snapshot(),
     applyRemote: (text) => store.load(text),
     isFresh: (text) => {
       try {
-        const s = deserialize(text, content);
-        return s.hearts === 0 && s.claimedTasks.length === 0 && Object.keys(s.residents).length <= content.starter.residents.length;
+        return isFreshGame(deserialize(text, content), content);
       } catch {
         return true;
       }
@@ -100,17 +112,86 @@ async function start(): Promise<void> {
   if (import.meta.env.VITE_SERIES2 !== '1') {
     saves.onSave = () => cloud.localChanged();
     ui.tasksExtra = () => cloudCard(cloud, describe, () => store.snapshot());
-    void cloud.init();
+    // The daily gift waits until the cloud save has had its say, so a gift never makes two saves look different.
+    ui.giftsHeld = true;
+    const release = () => { ui.giftsHeld = false; };
+    window.setTimeout(release, 6000);
+    void cloud.init(store.startedOver).finally(release);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') void cloud.flush();
+      else void cloud.init(); // does nothing once connected; tries again after an offline start
     });
+    window.addEventListener('online', () => void cloud.init().then(() => cloud.flush()));
   }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    store.catchUp();
+    store.settle();
+    scene?.followClock();
+    scene?.retryArt();
+  });
+  window.addEventListener('online', () => scene?.retryArt());
+  // Another page is already on a newer version of the game: this one must not touch its save. Open the new one here too.
+  store.onNewer = () => window.location.reload();
   new ResizeObserver(fitToStage).observe(stage);
 
   // Debug hook for automated checks in development builds only.
   if (import.meta.env.DEV) {
     (window as unknown as { nooklings: unknown }).nooklings = { store, game, ui, getScene: () => scene };
   }
+}
+
+/** Browser storage that never throws: where it is blocked, the sign-in simply is not remembered. */
+function safeStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
+  const memory = new Map<string, string>();
+  const use = <T>(real: (s: Storage) => T, spare: () => T): T => {
+    try {
+      return real(window.localStorage);
+    } catch {
+      return spare();
+    }
+  };
+  return {
+    getItem: (k) => use((s) => s.getItem(k), () => memory.get(k) ?? null),
+    setItem: (k, v) => use((s) => s.setItem(k, v), () => void memory.set(k, v)),
+    removeItem: (k) => use((s) => s.removeItem(k), () => void memory.delete(k)),
+  };
+}
+
+// ---------- opening screen ----------
+
+const opening = document.getElementById('opening');
+const openingBar = document.getElementById('opening-bar');
+
+/** Fill the bar as the first room's pictures arrive, then lift the opening screen away. */
+function showProgress(share: number): void {
+  if (openingBar) openingBar.style.width = `${Math.round(8 + share * 92)}%`;
+  if (share < 1 || !opening || opening.classList.contains('done')) return;
+  opening.classList.add('done');
+  try {
+    sessionStorage.removeItem('momolumi.tries');
+  } catch {
+    /* ignore */
+  }
+  window.setTimeout(() => opening.remove(), 600);
+  keepForOffline();
+}
+
+/**
+ * Keep the game on the phone (public/sw.js): after the first visit it opens at once and plays without a connection.
+ * The pictures not needed yet are fetched quietly in the background, unless the player is saving data.
+ */
+function keepForOffline(): void {
+  if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+  const saving = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true;
+  void navigator.serviceWorker
+    .register(`${import.meta.env.BASE_URL}sw.js`)
+    .then(() => navigator.serviceWorker.ready)
+    .then((reg) => {
+      const loaded = performance.getEntriesByType('resource').map((r) => r.name).filter((u) => u.startsWith(`${location.origin}${import.meta.env.BASE_URL}assets/`));
+      reg.active?.postMessage({ type: 'keep', art: allArtUrls().map((u) => new URL(u, location.href).href), code: loaded.filter((u) => /\.(js|css)$/.test(u)), fetchAll: !saving });
+    })
+    .catch(() => undefined);
 }
 
 // No browser pop-up menu on a long press or right click: holding is a game gesture.

@@ -1,47 +1,38 @@
 /**
- * Production art lookup. tools/import_art.py drops images into public/assets and writes
- * manifest.json. Anything missing falls back to the placeholder drawings.
+ * Production art lookup. tools/import_art.py puts images into public/assets; tools/build-asset-manifest.mjs lists them
+ * in art.generated.json, which is built into the game so it always matches the code. Anything missing falls back to
+ * the placeholder drawings.
  */
-export type Manifest = Record<string, string>;
+import list from './art.generated.json';
 
-let manifest: Manifest = {};
-/** Where the feet sit across each character image (0..1). Only images that are off-centre are listed. */
-let footXs: Record<string, number> = {};
-
-export async function loadManifest(): Promise<Manifest> {
-  try {
-    const res = await fetch(`${import.meta.env.BASE_URL}assets/manifest.json`, { cache: 'no-cache' });
-    manifest = res.ok ? ((await res.json()) as Manifest) : {};
-  } catch {
-    manifest = {};
-  }
-  try {
-    const res = await fetch(`${import.meta.env.BASE_URL}assets/anchors.json`, { cache: 'no-cache' });
-    const anchors = res.ok ? ((await res.json()) as Record<string, { footX?: number }>) : {};
-    footXs = {};
-    for (const [key, a] of Object.entries(anchors)) if (typeof a.footX === 'number' && a.footX !== 0.5) footXs[key] = a.footX;
-  } catch {
-    footXs = {};
-  }
-  return manifest;
-}
+/** [file, content hash, width, height, where the feet sit across a character image when they are off-centre (0..1)] */
+type Entry = [string, string, number, number, number?];
+const art = list as unknown as Record<string, Entry>;
 
 /** Horizontal position of the feet in a character image, as a fraction of its width. */
 export function footX(key: string): number {
-  return footXs[key] ?? 0.5;
+  return art[key]?.[4] ?? 0.5;
 }
 
 export function hasArt(key: string): boolean {
-  return key in manifest;
+  return Object.hasOwn(art, key);
 }
 
+/** The hash in the address changes only when the picture does, so a phone can keep every picture for good. */
 export function artUrl(key: string): string | null {
-  const path = manifest[key];
-  return path ? `${import.meta.env.BASE_URL}${path}` : null;
+  const a = hasArt(key) ? art[key]! : null;
+  return a ? `${import.meta.env.BASE_URL}assets/${a[0]}?v=${a[1]}` : null;
 }
 
-export function allArt(): Manifest {
-  return manifest;
+/** Pixel size of an image, known before it has been downloaded. */
+export function artSize(key: string): { width: number; height: number } | null {
+  const a = hasArt(key) ? art[key]! : null;
+  return a ? { width: a[2], height: a[3] } : null;
+}
+
+/** The address of every picture in this version of the game. */
+export function allArtUrls(): string[] {
+  return Object.keys(art).map((k) => artUrl(k)!);
 }
 
 export type Pose = 'idle' | 'walk' | 'walk2' | 'sit' | 'sleep' | 'happy';

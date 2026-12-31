@@ -311,6 +311,7 @@ const costumes: CostumeDef[] = [
   },
 ];
 
+// No Wish Stamps here: by now every First Resident is home, so a Friend Parcel has nobody new to bring.
 const L = (n: number) => n;
 const tasks: TaskDef[] = [
   {
@@ -323,7 +324,7 @@ const tasks: TaskDef[] = [
   },
   {
     id: 'meet_crumb', title: 'Flour everywhere', description: 'Invite Crumb to the Kitchen.', fromLevel: L(11),
-    condition: { kind: 'owns_resident', residentId: 'crumb' }, reward: { buttons: 60, wishStamps: 1, hearts: 8 }, goTo: 'invitations',
+    condition: { kind: 'owns_resident', residentId: 'crumb' }, reward: { buttons: 60, ribbons: 3, hearts: 8 }, goTo: 'invitations',
   },
   {
     id: 'meet_whisk', title: 'Wrapped in a tea towel', description: 'Open a Teatime Parcel (Home Level 12).', fromLevel: L(12),
@@ -335,7 +336,7 @@ const tasks: TaskDef[] = [
   },
   {
     id: 'meet_pekoe', title: 'Time for tea', description: 'Invite Pekoe (Home Level 13).', fromLevel: L(13),
-    condition: { kind: 'owns_resident', residentId: 'pekoe' }, reward: { buttons: 80, wishStamps: 1, hearts: 10 }, goTo: 'invitations',
+    condition: { kind: 'owns_resident', residentId: 'pekoe' }, reward: { buttons: 80, ribbons: 3, hearts: 10 }, goTo: 'invitations',
   },
   {
     id: 'meet_jammy', title: 'Sticky paws', description: 'Invite Jammy to the Yard (Home Level 14).', fromLevel: L(14),
@@ -351,7 +352,7 @@ const tasks: TaskDef[] = [
   },
   {
     id: 'bakers_dozen', title: "Baker's habit", description: 'Collect 8 batches from the oven.', fromLevel: L(15),
-    condition: { kind: 'baked', count: 8 }, reward: { buttons: 80, wishStamps: 1, hearts: 6 }, goTo: 'kitchen',
+    condition: { kind: 'baked', count: 8 }, reward: { buttons: 80, ribbons: 3, hearts: 6 }, goTo: 'kitchen',
   },
   {
     id: 'meet_sprinkle', title: 'Confetti', description: 'Invite Sprinkle (Home Level 16).', fromLevel: L(16),

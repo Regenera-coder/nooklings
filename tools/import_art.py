@@ -20,7 +20,8 @@ Source images are generated, so their pixel sizes, margins and framing vary. Thi
        - icons 256x256, panel 512x512, buttons 512x160, room 2400x1040,
          master turnarounds 2048x1024
   6. Writes smaller game copies to apps/client/public/assets/ plus anchors.json
-     (where the feet sit in each character image), then rebuilds the manifest.
+     (where the feet sit in each character image), then runs shrink_art.py, which stores
+     them as WebP and rebuilds the manifest.
 """
 from __future__ import annotations
 
@@ -521,7 +522,8 @@ def main() -> int:
             record(key, img.convert("RGBA"), img.convert("RGBA"), "reference only")
 
     (GAME / "anchors.json").write_text(json.dumps(anchors, indent=2) + "\n")
-    subprocess.run(["node", str(ROOT / "tools" / "build-asset-manifest.mjs")], check=True)
+    # Store the new art as WebP (about seven times smaller) and rebuild the art list.
+    subprocess.run([sys.executable, str(ROOT / "tools" / "shrink_art.py")], check=True)
 
     summary = [
         f"Expected {len(EXPECTED)} assets; found {len(best)}.",

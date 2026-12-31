@@ -106,6 +106,8 @@ export function serialize(state: GameState): string {
 
 export class SaveError extends Error {}
 
+const canPay = (wallet: Record<Currency, number>, cost: Partial<Record<Currency, number>>): boolean =>
+  (Object.entries(cost) as Array<[Currency, number]>).every(([k, v]) => wallet[k] >= v);
 const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 const nonNegInt = (v: unknown): number => Math.max(0, Math.floor(num(v)));
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
@@ -295,6 +297,16 @@ export function deserialize(text: string, content: Content): GameState {
   const rAct = rr.active as Raw | null | undefined;
   if (rAct && typeof rAct.studyId === 'string' && studies[rAct.studyId] && nonNegInt(rAct.level) === (research.levels[rAct.studyId] ?? 0) + 1 && nonNegInt(rAct.level) <= studies[rAct.studyId]!.levels.length) {
     research.active = { studyId: rAct.studyId, level: nonNegInt(rAct.level), startAt: num(rAct.startAt), endAt: num(rAct.endAt) };
+  }
+
+  // Before 0.19 a Furniture Parcel could use up the "first friend is guaranteed" promise, and an unlucky player could run
+  // out of every way to earn another Friend Parcel. One Friend Parcel (guaranteed again now) puts that right.
+  for (const pool of Object.values(content.parcels)) {
+    // Only where the price is Wish Stamps: anything else, like Treats, can always be earned again.
+    const stuck =
+      (pool.cost.wishStamps ?? 0) > 0 && pool.guaranteedFirst && content.residents[pool.guaranteedFirst] && !(pool.guaranteedFirst in residents) && (parcelsByPool[pool.id] ?? 0) > 0 && !canPay(wallet, pool.cost) &&
+      !(content.rules.threadPerStamp > 0 && wallet.mendingThread >= content.rules.threadPerStamp);
+    if (stuck) for (const [k, v] of Object.entries(pool.cost) as Array<[Currency, number]>) wallet[k] = Math.max(wallet[k], v);
   }
 
   const usedUids = Object.values(rooms).flatMap((r) => r.placements.map((p) => Number(p.uid.slice(1)) || 0));

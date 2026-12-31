@@ -1,11 +1,14 @@
 import * as Phaser from 'phaser';
-import { blockedGrid, companionOf, effectiveRoom, isRoomOpen, residentsAtHome, validatePlacement, type Cell, type FurnitureDef, type GameEvent, type PlacementError, type Placement } from '@nooklings/core';
+import { blockedGrid, companionOf, effectiveRoom, isRoomOpen, playReadyAt, playsLeftToday, residentsAtHome, validatePlacement, type Cell, type FurnitureDef, type GameEvent, type PlacementError, type Placement } from '@nooklings/core';
 import type { GameStore } from '../store';
-import { allArt } from '../assets';
+import { artUrl, charKey, hasArt, type Pose } from '../assets';
 import { succulentInPot } from '../garden/succulentArt';
+import { sound } from '../sound/sound';
+import { gentleMotion, prefs } from '../ui/prefs';
 import { drawFurniture, type DrawnItem } from './art';
 import { computeLayout, floorCellAt, wallSlotAt, type RoomLayout } from './layout';
 import { Companion } from './companion';
+import { RoomLight } from './light';
 import { Resident, type ResidentStatus, type World } from './resident';
 
 export interface PendingEdit {
@@ -29,9 +32,18 @@ export interface SceneCallbacks {
   onSelection(sel: Selection): void;
   onPending(edit: PendingEdit | null): void;
   onError(error: string): void;
+  /** The player tapped a friend who wanted to play. */
+  onPlay(residentId: string): void;
+  /** How much of the first room has been downloaded (0..1); 1 once it is on screen. */
+  onProgress(share: number): void;
 }
 
 const BG = 0x2b2130;
+const POSES: Pose[] = ['idle', 'walk', 'walk2', 'sit', 'sleep', 'happy'];
+/** The heart over a friend who would like to play: how long it stays, and the pause before the next one. */
+const WISH_MS = 14_000;
+const WISH_PAUSE_MS: [number, number] = [9_000, 18_000];
+const WISH_KEY = 'icon_home_heart';
 
 export class RoomScene extends Phaser.Scene {
   private store!: GameStore;
@@ -54,7 +66,18 @@ export class RoomScene extends Phaser.Scene {
   private pending: PendingEdit | null = null;
   private drag: { offC: number; offR: number } | null = null;
   private selection: Selection = { kind: 'none' };
-  private reducedMotion = false;
+  private light!: RoomLight;
+  private lightCheck = 0;
+  /** For checking the look of an hour in development. */
+  private hourOverride: number | null = null;
+  /** Pictures asked for but not here yet. */
+  private coming = new Set<string>();
+  private failed = new Map<string, number>();
+  /** Rooms shown most recently, whose pictures are kept ready. */
+  private recentRooms: string[] = [];
+  private firstShown = false;
+  private wish: { id: string; until: number; image: Phaser.GameObjects.Image } | null = null;
+  private nextWishAt = 4_000;
   private unsubscribe?: () => void;
 
   constructor() {
@@ -65,7 +88,6 @@ export class RoomScene extends Phaser.Scene {
     this.store = data.store;
     this.cb = data.callbacks;
     this.roomId = data.roomId;
-    this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
   }
 
   /** The room as it can be used now (a yard before its expansion is narrower). */
@@ -86,6 +108,7 @@ export class RoomScene extends Phaser.Scene {
   switchRoom(roomId: string): void {
     if (roomId === this.roomId || !this.store.content.rooms[roomId]) return;
     this.cancelPending();
+    this.endWish();
     for (const r of this.residents) r.container.destroy();
     this.residents = [];
     this.claims.clear();
@@ -95,19 +118,112 @@ export class RoomScene extends Phaser.Scene {
     this.select({ kind: 'none' });
     this.syncResidents(null);
     this.redrawAll();
+    this.followClock();
+    this.retryArt();
+    this.dropOldArt();
+    if (!gentleMotion()) this.cameras.main.fadeIn(180, 0x2b, 0x21, 0x30);
   }
 
   private get placements(): readonly Placement[] {
     return this.store.state.rooms[this.roomId]?.placements ?? [];
   }
 
-  preload(): void {
-    // Only art this game's content uses: residents and rooms of an unreleased series are not downloaded.
-    const content = this.store.content;
-    const themes = new Set(Object.values(content.rooms).map((r) => r.theme as string));
-    for (const [key, path] of Object.entries(allArt())) {
-      const part = key.split('_')[1] ?? '';
-      if (key.startsWith('char_') ? part in content.residents : key.startsWith('room_') ? themes.has(part) : key.startsWith('furn_') || key.startsWith('pet_')) this.load.image(key, path);
+  // ---------- pictures ----------
+  // Only what this room needs is downloaded and kept in the phone's graphics memory. Loading all of it at once used to
+  // mean over 100 MB before anything appeared.
+
+  /** Every picture this room needs right now: the background, its furniture, and its friends as they are dressed. */
+  private neededArt(roomId: string): Set<string> {
+    const { state, content } = this.store;
+    const keys = new Set<string>();
+    const add = (key: string | null) => {
+      if (key && hasArt(key)) keys.add(key);
+    };
+    const room = content.rooms[roomId];
+    if (!room) return keys;
+    add(`room_${room.theme}_background`);
+    const here = residentsAtHome(state, roomId).slice(0, content.rules.maxResidentsPerRoom);
+    // How everyone stands comes first, so the room fills up quickly; the other poses follow.
+    for (const id of here) add(charKey(id, 'idle', state.residents[id]?.form === 'decorated', state.residents[id]?.costume ?? null));
+    for (const p of state.rooms[roomId]?.placements ?? []) add(`furn_${p.defId}`);
+    add(WISH_KEY);
+    for (const id of here) {
+      for (const pose of POSES) add(charKey(id, pose, state.residents[id]?.form === 'decorated', state.residents[id]?.costume ?? null));
+      const pet = companionOf(state, id);
+      if (pet) for (const pose of ['idle', 'walk']) add(`pet_${pet}_${pose}`);
+    }
+    return keys;
+  }
+
+  /** Ask for whatever this room is missing (and one extra item, such as furniture about to be placed). */
+  private fetchArt(extra?: string): void {
+    const wanted = this.neededArt(this.roomId);
+    if (extra && hasArt(extra)) wanted.add(extra);
+    let asked = false;
+    for (const key of wanted) {
+      if (this.textures.exists(key) || this.coming.has(key)) continue;
+      this.coming.add(key);
+      this.load.image(key, artUrl(key)!);
+      asked = true;
+    }
+    if (asked && !this.load.isLoading()) this.load.start();
+    this.reportProgress();
+  }
+
+  /** Lift the opening screen once the room looks right: its background, furniture and everyone standing. Other poses can follow. */
+  private reportProgress(): void {
+    if (this.firstShown) return;
+    const wanted = [...this.neededArt(this.roomId)].filter((k) => !/^pet_|_(walk|walk2|sit|sleep|happy)$/.test(k));
+    const done = wanted.filter((k) => this.textures.exists(k) || this.failed.has(k)).length;
+    this.cb.onProgress(wanted.length ? Math.min(0.99, done / wanted.length) : 0.99);
+    if (done >= wanted.length) this.showFirst();
+  }
+
+  private showFirst(): void {
+    if (this.firstShown) return;
+    this.firstShown = true;
+    this.cb.onProgress(1);
+  }
+
+  /** Ask again for anything that did not arrive (the connection is back, or the player went to another room). */
+  retryArt(): void {
+    this.failed.clear();
+    this.fetchArt();
+    this.ensureSucculentTextures();
+  }
+
+  private watchLoader(): void {
+    let redraw = false;
+    this.load.on('filecomplete', (key: string) => {
+      this.coming.delete(key);
+      this.failed.delete(key);
+      if (key.startsWith('furn_') || key.startsWith('room_')) redraw = true;
+      this.reportProgress();
+    });
+    this.load.on('loaderror', (file: { key: string }) => {
+      this.coming.delete(file.key);
+      this.failed.set(file.key, (this.failed.get(file.key) ?? 0) + 1);
+      this.reportProgress();
+    });
+    this.load.on('complete', () => {
+      // The connection dropped part-way: try again, waiting a little longer each time (up to a minute).
+      const tries = Math.max(0, ...this.failed.values());
+      if (tries) this.time.delayedCall(Math.min(60_000, 2000 * 2 ** tries), () => this.fetchArt());
+    });
+    // Redraw at most once a frame, however many pictures arrived in it.
+    this.events.on('postupdate', () => {
+      if (!redraw) return;
+      redraw = false;
+      this.redrawAll();
+    });
+  }
+
+  /** Free the friends and backgrounds of rooms not visited lately: each picture takes about 1.4 MB of graphics memory. */
+  private dropOldArt(): void {
+    this.recentRooms = [this.roomId, ...this.recentRooms.filter((r) => r !== this.roomId)].slice(0, 2);
+    const keep = new Set<string>(this.recentRooms.flatMap((r) => [...this.neededArt(r)]));
+    for (const key of this.textures.getTextureKeys()) {
+      if (/^(char|room|pet)_/.test(key) && !keep.has(key)) this.textures.remove(key);
     }
   }
 
@@ -119,10 +235,17 @@ export class RoomScene extends Phaser.Scene {
     this.ghostCells = this.add.graphics().setDepth(13);
     this.layout = computeLayout(this.fullRoom, this.scale.width, this.scale.height);
     this.blocked = blockedGrid(this.room, this.placements, this.store.content);
+    this.light = new RoomLight(this, gentleMotion);
 
+    this.watchLoader();
+    // One slow picture must not keep the player out.
+    window.setTimeout(() => this.showFirst(), 10_000);
     this.syncResidents(null);
     this.redrawAll();
+    this.followClock();
+    this.fetchArt();
     this.ensureSucculentTextures();
+    this.dropOldArt();
 
     this.scale.on('resize', this.onResize, this);
     this.input.on('pointerdown', this.onPointerDown, this);
@@ -141,6 +264,10 @@ export class RoomScene extends Phaser.Scene {
       const r = this.residents.find((x) => x.def.id === c.residentId);
       if (r) c.update(delta, r, this.hiding);
     }
+    this.light.update(delta);
+    this.lightCheck += delta;
+    if (this.lightCheck > 30_000) this.followClock();
+    this.updateWish(now, delta);
     if (this.selection.kind === 'resident') {
       const sel = this.selection;
       const r = this.residents.find((x) => x.def.id === sel.id);
@@ -148,7 +275,106 @@ export class RoomScene extends Phaser.Scene {
     }
   }
 
+  // ---------- time of day ----------
+
+  /** Set the light from the phone's clock (or switch it off, if the player prefers). */
+  followClock(): void {
+    this.lightCheck = 0;
+    const d = new Date();
+    const hour = this.hourOverride ?? d.getHours() + d.getMinutes() / 60;
+    this.light.setHour(prefs().daylight === false ? null : hour);
+    sound.setScene(this.fullRoom.walls === false ? 'outdoors' : 'home', hour >= 20 || hour < 6);
+  }
+
+  /** Development only: look at the room at another hour. */
+  previewHour(hour: number | null): void {
+    this.hourOverride = hour;
+    this.followClock();
+  }
+
+  // ---------- "play with me" ----------
+
+  /** Now and then one friend with plays left today shows a heart: tapping them plays straight away. */
+  private updateWish(now: number, delta: number): void {
+    const w = this.wish;
+    if (w) {
+      const r = this.residents.find((x) => x.def.id === w.id);
+      if (!r || this.hiding || this.buildMode || now > w.until || !this.canPlay(w.id)) return this.endWish();
+      const at = r.followPoint();
+      const size = at.size * 0.42;
+      const bob = gentleMotion() ? 0 : Math.sin(now / 320) * size * 0.12;
+      const x = w.image.x === 0 ? at.x : w.image.x + (at.x - w.image.x) * Math.min(1, delta / 60);
+      w.image.setPosition(x, at.y - at.size * 1.32 + bob).setDisplaySize(size, size);
+      return;
+    }
+    if (now < this.nextWishAt || this.hiding || this.buildMode || !this.firstShown || !this.textures.exists(WISH_KEY)) return;
+    this.nextWishAt = now + 3000;
+    const ready = this.residents.filter((r) => r.status !== 'Sleeping' && r.status !== 'Chatting' && this.canPlay(r.def.id));
+    const pick = ready[Math.floor(Math.random() * ready.length)];
+    if (!pick) return;
+    this.wish = { id: pick.def.id, until: now + WISH_MS, image: this.add.image(0, 0, WISH_KEY).setDepth(4500) };
+  }
+
+  private canPlay(id: string): boolean {
+    const { state, content } = this.store;
+    const at = Date.now();
+    return playReadyAt(state, content, id) <= at && playsLeftToday(state, content, id, at) > 0;
+  }
+
+  private endWish(): void {
+    if (!this.wish) return;
+    this.wish.image.destroy();
+    this.wish = null;
+    this.nextWishAt = this.time.now + Phaser.Math.Between(...WISH_PAUSE_MS);
+  }
+
   // ---------- public API used by the UI ----------
+
+  /** Nobody and nothing is selected any more (the player went to another page). */
+  clearSelection(): void {
+    this.selection = { kind: 'none' };
+  }
+
+  /** Select a friend as if they had been tapped. False if they are not in this room right now. */
+  selectResident(id: string): boolean {
+    const r = this.residents.find((x) => x.def.id === id);
+    if (!r) return false;
+    r.poke(this.time.now);
+    sound.voice(id, r.status === 'Sleeping' ? 'sleepy' : 'happy');
+    this.select({ kind: 'resident', id, status: r.status });
+    return true;
+  }
+
+  /** Friends in this room, in the order they moved in. */
+  get residentIds(): string[] {
+    return this.residents.map((r) => r.def.id);
+  }
+
+  /** Let a friend walk in through the door (again), for the player to see. */
+  welcome(id: string): void {
+    const r = this.residents.find((x) => x.def.id === id);
+    r?.enterFrom(this.room.door, this.world(), this.time.now);
+  }
+
+  /** Rest while the room is out of sight (another page, or an Arcade game over it): saves battery. */
+  setShown(on: boolean): void {
+    if (on === this.awake) return;
+    this.awake = on;
+    if (on) this.game.loop.wake(true);
+    else this.sleepWhenReady();
+  }
+
+  private awake = true;
+
+  private sleepWhenReady(): void {
+    if (this.awake) return;
+    // Let downloads finish first: the loader needs the game loop.
+    if (this.load.isLoading() || !this.firstShown) {
+      window.setTimeout(() => this.sleepWhenReady(), 500);
+      return;
+    }
+    this.game.loop.sleep();
+  }
 
   /** Hide and Seek: hide everyone (true) or bring them back (false). */
   setHiding(on: boolean): void {
@@ -176,6 +402,9 @@ export class RoomScene extends Phaser.Scene {
 
   setBuildMode(on: boolean): void {
     this.buildMode = on;
+    // Plain light while decorating, so colours and squares are easy to judge.
+    this.light.setVisible(!on);
+    if (on) this.endWish();
     if (!on) this.cancelPending();
     this.select({ kind: 'none' });
     this.drawGrid();
@@ -184,6 +413,7 @@ export class RoomScene extends Phaser.Scene {
   beginPlace(defId: string): void {
     const def = this.store.content.furniture[defId];
     if (!def) return;
+    this.fetchArt(`furn_${defId}`);
     const spot = this.findValidSpot(def) ?? { col: Math.max(0, Math.floor((this.room.cols - def.w) / 2)), row: def.layer === 'wall' ? 0 : 2 };
     this.setPending({ mode: 'new', defId, col: spot.col, row: spot.row, flipped: false, originalFlipped: false, valid: true });
   }
@@ -198,6 +428,13 @@ export class RoomScene extends Phaser.Scene {
     if (!this.pending) return;
     if (!this.store.content.furniture[this.pending.defId]?.canFlip) return;
     this.setPending({ ...this.pending, flipped: !this.pending.flipped });
+  }
+
+  /** Put the piece down where it is. False if it does not fit there (and the player has been told why). */
+  finishPending(): boolean {
+    if (!this.pending) return true;
+    this.confirmPending();
+    return !this.pending;
   }
 
   confirmPending(): void {
@@ -244,6 +481,11 @@ export class RoomScene extends Phaser.Scene {
       blocked: this.blocked,
       claims: this.claims,
       residentCells: () => this.residents.map((r) => ({ id: r.def.id, cell: r.currentCell })),
+      others: (id) => (this.hiding ? [] : this.residents.filter((r) => r.def.id !== id)),
+      night: this.light.night,
+      speak: (id, feeling) => {
+        if (!this.hiding && this.awake) sound.voice(id, feeling, feeling === 'chat' ? 0.4 : 1);
+      },
     };
   }
 
@@ -273,7 +515,7 @@ export class RoomScene extends Phaser.Scene {
         const taken = new Set(this.residents.map((x) => `${x.currentCell.col},${x.currentCell.row}`));
         let start = this.firstFreeNear({ col: 3 + i * 2, row: 3 });
         for (let c = 0; taken.has(`${start.col},${start.row}`) && c < this.room.cols; c++) start = this.firstFreeNear({ col: c, row: 4 });
-        r = new Resident(this, def, start, this.reducedMotion);
+        r = new Resident(this, def, start);
         r.setLayout(this.layout);
         this.residents.push(r);
         if (id === joined) r.enterFrom(this.room.door, this.world(), this.time.now);
@@ -298,12 +540,13 @@ export class RoomScene extends Phaser.Scene {
       return false;
     });
     for (const [pet, residentId] of wanted) {
-      if (!this.companions.some((c) => c.id === pet)) this.companions.push(new Companion(this, pet, residentId, this.reducedMotion));
+      if (!this.companions.some((c) => c.id === pet)) this.companions.push(new Companion(this, pet, residentId));
     }
   }
 
   private onStateChanged(events: GameEvent[]): void {
     this.blocked = blockedGrid(this.room, this.placements, this.store.content);
+    this.fetchArt();
     this.redrawFurniture();
     this.ensureSucculentTextures();
     const now = this.time.now;
@@ -388,7 +631,12 @@ export class RoomScene extends Phaser.Scene {
       const colour = g.colours[info.colour];
       if (!species || !colour) continue;
       this.succulentPending.add(id);
-      void succulentInPot(species, { seedling: g.seedlingColour }, colour, info.pattern).then((canvas) => {
+      void succulentInPot(species, { seedling: g.seedlingColour }, colour, info.pattern).catch(() => null).then((canvas) => {
+        if (!canvas) {
+          // A picture it is made from did not arrive: try again shortly.
+          this.succulentPending.delete(id);
+          if (this.sys.isActive()) this.time.delayedCall(15_000, () => this.ensureSucculentTextures());
+        }
         if (!canvas || this.textures.exists(key) || !this.sys.isActive()) return;
         this.textures.addCanvas(key, canvas);
         this.redrawAll();
@@ -414,6 +662,7 @@ export class RoomScene extends Phaser.Scene {
       if (this.pending?.uid === p.uid) d.container.setVisible(false);
       this.drawn.set(p.uid, d);
     }
+    this.light.layout(this.layout, this.placements, this.drawn, this.fullRoom.walls === false);
   }
 
   private drawRoom(): void {
@@ -430,6 +679,11 @@ export class RoomScene extends Phaser.Scene {
       return;
     }
     this.roomImage.setVisible(false);
+    // Its picture is on the way: a plain frame until then, never the drawn stand-in.
+    if (hasArt(bgKey)) {
+      g.fillStyle(0x3b2a40, 1).fillRect(l.ox, l.wallTop, l.width, l.wallH + l.floorH);
+      return;
+    }
     if (room.theme === 'sunroom') this.drawSunroom();
     else if (room.walls === false) this.drawYard();
     else this.drawLiving();
@@ -545,7 +799,13 @@ export class RoomScene extends Phaser.Scene {
   }
 
   private hitTest(x: number, y: number): Selection {
-    for (const r of this.residents) {
+    if (this.wish) {
+      // The heart is part of the friend it belongs to.
+      const b = this.wish.image.getBounds();
+      if (x >= b.left - 10 && x <= b.right + 10 && y >= b.top - 10 && y <= b.bottom + 10) return { kind: 'resident', id: this.wish.id, status: 'Idle' };
+    }
+    // Friends in front first, so the one you see is the one you tap.
+    for (const r of [...this.residents].sort((p, q) => q.container.depth - p.container.depth)) {
       const b = r.bounds();
       if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) return { kind: 'resident', id: r.def.id, status: r.status };
     }
@@ -569,7 +829,19 @@ export class RoomScene extends Phaser.Scene {
   private onPointerDown(pointer: Phaser.Input.Pointer): void {
     const { x, y } = pointer;
     if (!this.buildMode) {
-      this.select(this.hitTest(x, y));
+      const hit = this.hitTest(x, y);
+      if (hit.kind === 'resident') {
+        const r = this.residents.find((q) => q.def.id === hit.id);
+        r?.poke(this.time.now);
+        sound.voice(hit.id, r?.status === 'Sleeping' ? 'sleepy' : 'happy');
+        sound.buzz(8);
+        if (this.wish?.id === hit.id) {
+          this.endWish();
+          this.cb.onPlay(hit.id);
+          return;
+        }
+      }
+      this.select(hit);
       return;
     }
     if (this.pending) {
@@ -601,6 +873,11 @@ export class RoomScene extends Phaser.Scene {
 
   private onPointerMove(pointer: Phaser.Input.Pointer): void {
     if (!this.drag || !this.pending || !pointer.isDown) return;
+    // A mouse button let go outside the room is never reported to it.
+    if (!pointer.wasTouch && (pointer.event as MouseEvent).buttons === 0) {
+      this.drag = null;
+      return;
+    }
     const l = this.layout;
     const def = this.store.content.furniture[this.pending.defId]!;
     const col = Math.round((pointer.x - l.ox) / l.cw - this.drag.offC);

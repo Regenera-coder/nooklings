@@ -43,4 +43,8 @@ describe('Ready summary', () => {
     expect(readySummary(grown, c, T).find((r) => r.kind === 'garden')?.count).toBe(1);
   });
 
+  it('welcomes friends home before collecting gifts, so they leave one too', () => {
+    const s: GameState = { ...home(8), expeditions: [{ routeId: Object.keys(c.expeditions)[0]!, residentId: 'snug', startAt: T - 2 * H, endAt: T - H }] };
+    expect(readySummary(s, c, T)[0]?.kind).toBe('trip');
+  });
 });
