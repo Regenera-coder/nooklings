@@ -61,7 +61,11 @@ import {
   type ParcelKind,
   type ResidentDef,
   type TaskDef,
+  lights,
+  taleStatus,
+  talesReady,
 } from '@nooklings/core';
+import { NOTES, SUNDAY_LETTERS } from '@nooklings/content';
 import { Arcade } from '../arcade/arcade';
 import { artUrl, charKey } from '../assets';
 import { succulentArtUrl, succulentImage } from '../garden/succulentArt';
@@ -69,6 +73,8 @@ import { reasonText, type PendingEdit, type RoomScene, type Selection } from '..
 import { portraitUrl, setPortrait } from '../portraits';
 import { bondHearts, button, cardArt, clock, costChips, CURRENCY, el, icon, iconButton, moodChips, priceChips, seconds, tagChips, uiIcon } from './dom';
 import { refreshInPlace } from './live';
+import { choiceButton, type Choice } from './pick';
+import { pips, StoryView } from './story';
 import { gentleMotion, prefs, setPrefs } from './prefs';
 import { ShopView } from './shop';
 import { sound } from '../sound/sound';
@@ -153,9 +159,6 @@ export class GameUI {
   private tending = false;
   private gardenTab: 'plants' | 'bag' | 'goals' = 'plants';
   private gardenView: 'map' | 'book' = 'map';
-  /** A dropdown on the page is being used: hold off redrawing until it is done (a redraw would close it). */
-  private pickingUntil = 0;
-  private renderWaiting = false;
   private readonly arcade: Arcade;
   /** Where to return after Hide and Seek. */
   private beforeHide: { tab: Tab; roomId: string } | null = null;
@@ -173,6 +176,10 @@ export class GameUI {
   private undo: CommandInput[] = [];
   private undoAt = 0;
   private undoing = false;
+  readonly story: StoryView;
+  /** The title screen has been tapped: gifts and good news may begin. */
+  private started = false;
+  private readonly friendBar = document.getElementById('friend-bar')!;
   private readonly readyBox = document.getElementById('ready')!;
   private readyKey = '';
 
@@ -229,6 +236,17 @@ export class GameUI {
       scrollTop: () => { this.page.scrollTop = 0; },
       confirmSpend: (cost, what, then) => this.confirmSpend(cost as Partial<Record<Currency, number>>, what, then),
     });
+    this.story = new StoryView({
+      content,
+      getState,
+      run: (cmd) => { this.run(cmd); },
+      onShown: (on) => {
+        this.getScene()?.setHushed(on);
+        if (on) return;
+        this.render();
+        this.nextParty();
+      },
+    });
     this.arcade = new Arcade({
       content,
       getState,
@@ -246,9 +264,7 @@ export class GameUI {
     this.wireTapSounds();
     this.applyInterfaceArt();
     this.renderRoomTabs();
-    this.watchPickers();
     window.setInterval(() => this.tick(), 1000);
-    window.setTimeout(() => this.claimDailyGift(), 1500);
     this.renderTop();
     this.renderBadges();
     this.snapshotPlacements();
@@ -297,6 +313,26 @@ export class GameUI {
       }
     }
     document.body.classList.toggle('ui-art', any);
+  }
+
+  /** The title screen has been tapped. New players, and anyone who has not seen it yet, get the opening first. */
+  begin(): void {
+    if (this.started) return;
+    this.started = true;
+    const arrive = () => {
+      const scene = this.getScene();
+      const first = scene?.residentIds[0];
+      if (scene && first && this.tab === 'home') window.setTimeout(() => scene.speakUp(first, 'hello'), 700);
+      window.setTimeout(() => this.claimDailyGift(), 2600);
+    };
+    if (this.getState().flags.includes('seen:opening')) return arrive();
+    this.setTab('home');
+    this.story.opening(arrive);
+  }
+
+  /** The speech marks over a friend were tapped, or "Listen" somewhere else. */
+  listenTo(id: string): void {
+    this.story.friend(id);
   }
 
   // ---------- navigation ----------
@@ -362,6 +398,8 @@ export class GameUI {
     if (!bar) return;
     const s = this.getState();
     bar.hidden = this.tab !== 'home';
+    bar.classList.toggle('under', !!this.friendShown());
+    this.homeActions.classList.toggle('under', !!this.friendShown());
     bar.replaceChildren();
     const level = levelFor(s.hearts, this.content);
     for (const id of this.content.roomOrder) {
@@ -449,41 +487,7 @@ export class GameUI {
     this.noticeTask(events);
     this.recordUndo(events);
     // Something changed by itself (the daily gift, a cloud save) while a dropdown is open: redraw once it closes.
-    if (this.picking()) {
-      this.renderWaiting = true;
-      this.renderBadges();
-      return;
-    }
     this.render();
-  }
-
-  private picking(): boolean {
-    const active = document.activeElement;
-    return Date.now() < this.pickingUntil || (active instanceof HTMLSelectElement && this.page.contains(active));
-  }
-
-  /** Watch the page's dropdowns from the first touch, before the browser has even opened them. */
-  private watchPickers(): void {
-    const isSelect = (t: EventTarget | null) => t instanceof HTMLSelectElement;
-    const start = (e: Event) => {
-      if (isSelect(e.target)) this.pickingUntil = Date.now() + 20_000;
-    };
-    const finish = (e: Event) => {
-      if (!isSelect(e.target)) return;
-      this.pickingUntil = 0;
-      // Let the change go through first, then catch up on anything that was held back.
-      window.setTimeout(() => {
-        if (this.renderWaiting && !this.picking()) {
-          this.renderWaiting = false;
-          this.render();
-        }
-      }, 0);
-    };
-    this.page.addEventListener('pointerdown', start, true);
-    this.page.addEventListener('touchstart', start, { capture: true, passive: true });
-    this.page.addEventListener('focusin', start, true);
-    this.page.addEventListener('change', finish, true);
-    this.page.addEventListener('focusout', finish, true);
   }
 
   private toasts: Array<{ text: string; ms: number }> = [];
@@ -496,7 +500,7 @@ export class GameUI {
    * own tap (`now`) goes straight up; small news (`minor`) is skipped when better news is waiting.
    */
   toast(text: string, ms = 1900, rank: 'now' | 'news' | 'minor' = 'news'): void {
-    if (this.hushed && rank !== 'now') return;
+    if ((this.hushed || !this.started) && rank !== 'now') return;
     if (rank === 'now') {
       this.toasts = [];
       return this.showToast(text, ms);
@@ -539,6 +543,7 @@ export class GameUI {
     tasks: { icon: 'icon_tab_tasks', glyph: '✓', label: (n) => `${n} task reward${n > 1 ? 's' : ''}`, act: 'Claim', collect: true },
     invitations: { icon: 'icon_tab_nookbook', glyph: '✉', label: (n) => `${n} to invite`, act: 'Invite' },
     series: { icon: 'icon_tab_nookbook', glyph: '★', label: (n) => `${n} series reward${n > 1 ? 's' : ''}`, act: 'Collect', collect: true },
+    tales: { icon: 'icon_tab_nookbook', glyph: '…', label: (n) => (n > 1 ? `${n} friends have a story` : 'A friend has a story'), act: 'Listen' },
     parcels: { icon: 'icon_wish_stamp', glyph: '✉', label: () => 'Friend Parcel', act: 'Open' },
   };
 
@@ -546,7 +551,7 @@ export class GameUI {
   private renderReady(): void {
     const box = this.readyBox;
     const items = this.tab === 'home' && !this.build && !this.revealing && this.selection.kind === 'none' && isRoomOpen(this.getState(), this.content, this.roomId) ? readySummary(this.getState(), this.content, Date.now()) : [];
-    const open = prefs().readyOpen ?? true;
+    const open = prefs().readyOpen ?? false;
     const quiet = this.tab !== 'home' || this.build || this.revealing || this.selection.kind !== 'none';
     const first = !quiet && levelFor(this.getState().hearts, this.content) < 4 ? taskStates(this.getState(), this.content).find((t) => t.status === 'active')?.def : undefined;
     const key = `${open}|${first?.id ?? ''}|${items.map((i) => `${i.kind}:${i.count}`).join(',')}`;
@@ -556,18 +561,20 @@ export class GameUI {
     box.hidden = items.length === 0 && !first;
     box.classList.toggle('only-task', items.length === 0);
     if (box.hidden) return;
-    if (first && (open || !items.length)) {
-      // New players: the task to do now, right on the Home screen.
+    box.classList.toggle('has-task', !!first);
+    if (first) {
+      // New players: the task to do now, right on the Home screen, whether the list is folded or not.
       const row = el('div', 'ready-row ready-task');
       row.append(uiIcon('icon_tab_tasks', '✓', 'ready-ico'), el('span', 'grow', first.title), button('Show', 'btn small', () => { this.tasksView = 'tasks'; this.setTab('tasks'); }));
       box.append(row);
     }
     if (!items.length) return;
-    const total = items.reduce((a, i) => a + i.count, 0);
+    // Stories are one thing to enjoy at leisure, not twenty things to get through.
+    const total = items.reduce((a, i) => a + (i.kind === 'tales' ? 1 : i.count), 0);
     box.classList.toggle('folded', !open);
     const head = el('button', 'ready-h');
     head.setAttribute('aria-expanded', String(open));
-    head.append(el('b', '', 'Ready'), el('span', 'ready-n', String(total)), el('span', 'ready-caret', open ? '▾' : '▸'));
+    head.append(el('b', '', 'Ready'), el('span', 'ready-n', String(total)), el('i', `chev${open ? ' up' : ''}`));
     head.addEventListener('click', () => {
       setPrefs({ readyOpen: !open });
       this.renderReady();
@@ -652,6 +659,7 @@ export class GameUI {
         }
         break;
       case 'parcels': go('parcels'); break;
+      case 'tales': { const who = talesReady(s, this.content, Date.now()); if (who[0]) this.story.friend(who[0]); break; }
     }
     this.readyKey = '';
     this.render();
@@ -872,7 +880,7 @@ export class GameUI {
       case 'discovered': {
         const names = e.keys.map((k) => { const [sp, col] = k.split(':'); return succulentName(this.content, sp ?? '', col ?? ''); });
         const pats = e.patterns.map((p) => this.content.garden?.patterns[p]?.name ?? p);
-        const parts = [names.length ? `New in your Succulent book: ${names.join(', ')}` : '', pats.length ? `New leaf pattern: ${pats.join(', ')}!` : ''].filter(Boolean);
+        const parts = [names.length > 1 ? `${names.length} new plants in your Succulent book` : names.length ? `New in your Succulent book: ${names[0]}` : '', pats.length ? `New leaf pattern: ${pats.join(', ')}!` : ''].filter(Boolean);
         this.toast(parts.join(' · '), 3200);
         break;
       }
@@ -883,7 +891,7 @@ export class GameUI {
         this.toast(e.bondUp ? `${this.content.residents[e.residentId]?.name} loved the ${e.name} and reached Bond ${e.newBondLevel}!` : `${this.content.residents[e.residentId]?.name} loved the ${e.name}`, 2600);
         break;
       case 'daily_gift':
-        this.toast(`Daily gift: +${e.buttons} Buttons${e.hearts ? ` and ${e.hearts} Hearts` : ''}. See you tomorrow!`, 3000);
+        this.celebrateGift(e.buttons, e.hearts);
         break;
       case 'research_started':
         this.toast(`Started studying ${this.content.research?.studies[e.studyId]?.name ?? ''}`, 2000);
@@ -941,7 +949,7 @@ export class GameUI {
   }
 
   private nextParty(): void {
-    if (this.revealing || this.arcade.isOpen || !this.party.length) return;
+    if (!this.started || this.story.open || this.revealing || this.arcade.isOpen || !this.party.length) return;
     this.revealing = true;
     this.reveal.replaceChildren(this.party.shift()!());
     this.reveal.hidden = false;
@@ -1012,6 +1020,27 @@ export class GameUI {
     });
   }
 
+  /** The daily gift comes from one of the friends, with a few words. On Sundays, once the lights are all on, Momo writes. */
+  private celebrateGift(buttons: number, hearts: number): void {
+    const s = this.getState();
+    const day = Math.floor((Date.now() + (this.content.rules.dayOffsetMs ?? 0)) / 86_400_000);
+    const gift = el('div', 'rewards');
+    gift.append(...costChips({ buttons, hearts }));
+    if (new Date().getDay() === 0 && s.flags.includes('seen:ending')) {
+      const letter = SUNDAY_LETTERS[Math.floor(day / 7) % SUNDAY_LETTERS.length]!;
+      const words = el('p', 'hand', letter);
+      return this.celebrate(() => this.partyCard({ art: artUrl('pet_carrier_pigeon_idle'), title: 'A letter from Momo', lines: [words, gift] }));
+    }
+    const id = s.residentOrder[day % s.residentOrder.length]!;
+    const def = this.content.residents[id]!;
+    const r = s.residents[id]!;
+    this.celebrate(() => this.partyCard({
+      art: portraitUrl(def, { decorated: r.form === 'decorated', costume: r.costume }),
+      title: `A present from ${def.name}`,
+      lines: [el('p', 'hand', NOTES[id] ?? 'For you.'), gift],
+    }));
+  }
+
   private celebrateFriend(def: ResidentDef, where: string, roomId: string): void {
     this.celebrate(() => {
       sound.play('reveal_rare');
@@ -1033,7 +1062,7 @@ export class GameUI {
     if (this.detailId !== id) return;
     this.cheer = { id, until: Date.now() + 1500 };
     sound.voice(id, 'happy');
-    window.setTimeout(() => { if (this.detailId === id && !this.picking()) this.render(); }, 1550);
+    window.setTimeout(() => { if (this.detailId === id) this.render(); }, 1550);
   }
 
   private run(cmd: CommandInput): GameEvent[] | null {
@@ -1051,7 +1080,7 @@ export class GameUI {
   giftsHeld = false;
 
   private claimDailyGift(): void {
-    if (this.giftsHeld || this.revealing || this.arcade.isOpen) return;
+    if (!this.started || this.story.open || this.giftsHeld || this.revealing || this.arcade.isOpen) return;
     if (dailyGiftReady(this.getState(), this.content, Date.now())) this.run({ type: 'claim_daily_gift', at: Date.now() });
   }
 
@@ -1062,8 +1091,7 @@ export class GameUI {
       (this.tab === 'nookbook' && this.detailId !== null) ||
       (this.tab === 'explore' && (this.exploreView === 'outdoors' || this.exploreView === 'kitchen' || this.exploreView === 'garden')) ||
       (this.tab === 'research' && !!this.getState().research.active);
-    // Don't redraw under an open dropdown (Lives in, Companion, who goes exploring or bakes): it would close it.
-    if (hasCountdown && !this.revealing && !this.arcade.isOpen && !this.picking()) this.renderLive();
+    if (hasCountdown && !this.revealing && !this.arcade.isOpen) this.renderLive();
     else this.renderBadges();
   }
 
@@ -1175,6 +1203,11 @@ export class GameUI {
     }
     if (this.tab !== 'home') refreshInPlace(page, nextPage);
     if (!panel.hidden) refreshInPlace(panel, nextPanel);
+    if (!this.friendBar.hidden) {
+      const nextBar = el('div');
+      this.drawFriendBar(nextBar);
+      refreshInPlace(this.friendBar, nextBar);
+    }
     this.renderBadges();
   }
 
@@ -1222,8 +1255,12 @@ export class GameUI {
     const here = this.content.levels.find((l) => l.level === level)?.hearts ?? 0;
     document.getElementById('home-name')!.textContent = s.homeName;
     document.getElementById('lvl')!.textContent = `Lv ${level}`;
-    document.getElementById('hearts-text')!.textContent = next ? `♥ ${s.hearts}/${next.hearts}` : `♥ ${s.hearts}`;
-    const pct = next ? ((s.hearts - here) / (next.hearts - here)) * 100 : 100;
+    // At the last level Hearts have done their work: the bar counts the lights instead.
+    const lit = lights(s, this.content);
+    const count = document.getElementById('hearts-text')!;
+    count.textContent = next ? `♥ ${s.hearts}/${next.hearts}` : `✦ ${lit.on}/${lit.total} lights`;
+    count.parentElement!.classList.toggle('lights', !next);
+    const pct = next ? ((s.hearts - here) / (next.hearts - here)) * 100 : (lit.on / Math.max(1, lit.total)) * 100;
     (document.getElementById('hearts-fill') as HTMLElement).style.width = `${Math.max(0, Math.min(100, pct))}%`;
     document.getElementById('res-buttons')!.textContent = String(s.wallet.buttons);
     document.getElementById('res-stamps')!.textContent = String(s.wallet.wishStamps);
@@ -1242,7 +1279,7 @@ export class GameUI {
     const ready = readySummary(s, this.content, now);
     const bookDue =
       s.residentOrder.some((id) => !s.flags.includes(`viewed:${id}`) && id !== 'snug') ||
-      ready.some((r) => r.kind === 'series');
+      ready.some((r) => r.kind === 'series' || r.kind === 'tales');
     // Numbers for things waiting to be collected; a plain dot for something new to look at.
     const count = (kinds: ReadyItem['kind'][]) => ready.filter((r) => kinds.includes(r.kind)).reduce((a, r) => a + r.count, 0);
     const counts: Partial<Record<Tab, number>> = {
@@ -1283,6 +1320,8 @@ export class GameUI {
     this.trayShown = tray;
     if (!this.build) this.trayTop = 0;
     if (wasHidden !== panel.hidden) this.onLayoutChange();
+    this.friendBar.replaceChildren();
+    this.drawFriendBar(this.friendBar);
   }
 
   /** Fill the side panel; false when there is nothing to show in it. */
@@ -1299,9 +1338,6 @@ export class GameUI {
     } else if (this.tab === 'home' && this.selection.kind === 'furniture') {
       show = true;
       this.renderFurniture(panel, this.selection.defId, this.selection.uid);
-    } else if (this.tab === 'home' && this.selection.kind === 'resident') {
-      show = true;
-      this.renderResidentPanel(panel, this.selection.id, this.selection.status);
     }
     return show;
   }
@@ -1418,35 +1454,43 @@ export class GameUI {
     panel.append(acts);
   }
 
-  private renderResidentPanel(panel: HTMLElement, id: string, status: string): void {
-    const def = this.content.residents[id];
-    const owned = this.getState().residents[id];
-    if (!def || !owned) return;
-    const mini = el('div', 'mini');
-    const img = el('img');
+  /** The friend who has been tapped in the room, if any. */
+  private friendShown(): { id: string } | null {
+    const sel = this.selection;
+    return this.tab === 'home' && !this.build && sel.kind === 'resident' && sel.id in this.getState().residents ? { id: sel.id } : null;
+  }
+
+  /** What can be done with the friend who was tapped: along the bottom, so the room and the friend stay in view. */
+  private drawFriendBar(bar: HTMLElement): void {
+    const shown = this.friendShown();
+    bar.hidden = !shown;
+    if (!shown) return;
+    const { id } = shown;
+    const def = this.content.residents[id]!;
+    const owned = this.getState().residents[id]!;
+    const img = el('img', 'fb-face');
     img.src = portraitUrl(def, { decorated: owned.form === 'decorated', costume: owned.costume });
     img.alt = '';
-    const names = el('div');
-    names.append(el('h2', '', def.name), el('p', 'sub', `${def.mood} · ${status}`));
-    mini.append(img, names);
-    panel.append(mini);
-    const bond = bondProgress(owned.bondXp, this.content);
-    const line = el('p', 'hint');
-    line.append(document.createTextNode('Bond '), bondHearts(bond.level));
-    panel.append(line);
-    const happy = this.happyLine(id);
-    if (happy) panel.append(happy);
-    else panel.append(el('p', 'hint', def.tagline));
-    const acts = el('div', 'acts');
-    acts.append(this.playButton(id, 'act primary'));
-    const treat = this.treatButton(id, 'act wide');
+    const words = el('div', 'fb-words');
+    const top = el('div', 'fb-top');
+    top.append(el('b', '', def.name), bondHearts(bondProgress(owned.bondXp, this.content).level));
+    words.append(top, this.happyLine(id, true) ?? el('span', 'happy-line', def.tagline));
+    const acts = el('div', 'fb-acts');
+    const tale = taleStatus(this.getState(), this.content, id, Date.now());
+    if (tale?.ready) acts.append(button('Listen', 'btn primary', () => this.story.friend(id)));
+    acts.append(this.playButton(id, `btn${tale?.ready ? '' : ' primary'}`, true));
+    const treat = this.treatButton(id, 'btn', true);
     if (treat) acts.append(treat);
-    acts.append(button('Open page', 'act', () => this.openCharacter(id)), button('Next ›', 'act', () => this.nextFriend(id)));
-    panel.append(acts);
+    acts.append(button('Page', 'btn', () => this.openCharacter(id)));
+    const next = button('', 'btn next', () => this.nextFriend(id));
+    next.append(el('i', 'chev right'));
+    next.setAttribute('aria-label', 'Next friend');
+    acts.append(next);
+    bar.append(img, words, acts);
   }
 
   /** "Happy" with today's gift, or what the room still needs, tag by tag. Null when friends rules are off. */
-  private happyLine(id: string): HTMLElement | null {
+  private happyLine(id: string, short = false): HTMLElement | null {
     const s = this.getState();
     const st = happyStatus(s, this.content, id);
     const rules = this.content.friends;
@@ -1463,12 +1507,19 @@ export class GameUI {
     line.append(document.createTextNode('Needs'));
     const lacking = st.tags.filter((x) => !x.ok);
     for (const t of lacking) line.append(el('span', 'tag want', `${t.tag} ${t.have}/${t.need}`));
-    line.append(document.createTextNode('here'), button('Find decor', 'link', () => { this.shop.open('furniture', { moods: lacking.map((t) => t.tag) }); this.setTab('shop'); }));
+    if (!short) line.append(document.createTextNode('here'));
+    line.append(button('Find decor', 'link', () => { this.shop.open('furniture', { moods: lacking.map((t) => t.tag) }); this.setTab('shop'); }));
     line.title = `More ${st.tags.filter((x) => !x.ok).map((x) => x.tag).join(' and ')} decor in the ${this.content.rooms[st.room]?.name ?? 'room'} makes ${this.content.residents[id]?.name} Happy`;
     return line;
   }
 
   /** On to the next friend in this room, then to the next room with someone in it. */
+  private friendChoice(id: string): Choice {
+    const def = this.content.residents[id]!;
+    const r = this.getState().residents[id];
+    return { value: id, label: def.name, art: portraitUrl(def, { decorated: r?.form === 'decorated', costume: r?.costume }) };
+  }
+
   private nextFriend(id: string): void {
     const scene = this.getScene();
     if (!scene) return;
@@ -1487,21 +1538,21 @@ export class GameUI {
   }
 
   /** "Give a Treat", once baking is open. */
-  private treatButton(id: string, cls: string): HTMLButtonElement | null {
+  private treatButton(id: string, cls: string, short = false): HTMLButtonElement | null {
     const s = this.getState();
     const { baking } = this.content;
     if (!baking || levelFor(s.hearts, this.content) < (this.content.levels.find((l) => l.unlocks.includes('baking'))?.level ?? 99)) return null;
     const given = treatGivenToday(s, this.content, id, Date.now());
-    return button(given ? 'Treat given today' : `Give a Treat (${s.wallet.treats})`, cls, () => this.run({ type: 'give_treat', residentId: id, at: Date.now() }), onTrip(s, id) || given || !canAfford(s, baking.giftCost));
+    return button(short ? (given ? 'Treat given' : `Treat · ${s.wallet.treats}`) : given ? 'Treat given today' : `Give a Treat (${s.wallet.treats})`, cls, () => this.run({ type: 'give_treat', residentId: id, at: Date.now() }), onTrip(s, id) || given || !canAfford(s, baking.giftCost));
   }
 
-  private playButton(id: string, cls: string): HTMLButtonElement {
+  private playButton(id: string, cls: string, short = false): HTMLButtonElement {
     const wait = playReadyAt(this.getState(), this.content, id) - Date.now();
     const def = this.content.residents[id]!;
-    if (onTrip(this.getState(), id)) return button(`${def.name} is exploring`, cls, () => undefined, true);
+    if (onTrip(this.getState(), id)) return button(short ? 'Exploring' : `${def.name} is exploring`, cls, () => undefined, true);
     const left = playsLeftToday(this.getState(), this.content, id, Date.now());
-    if (left <= 0) return button('Play again tomorrow', cls, () => undefined, true);
-    return button(wait > 0 ? `Play in ${seconds(wait)}` : `Play · ${left} left today`, cls, () => {
+    if (left <= 0) return button(short ? 'Played today' : 'Play again tomorrow', cls, () => undefined, true);
+    return button(wait > 0 ? `Play in ${seconds(wait)}` : short ? `Play · ${left}` : `Play · ${left} left today`, cls, () => {
       this.run({ type: 'play', residentId: id, at: Date.now() });
     }, wait > 0);
   }
@@ -1702,7 +1753,7 @@ export class GameUI {
     if (this.detailId) return this.renderDetail(this.detailId);
     const s = this.getState();
     const allSeries = this.content.series;
-    if (!allSeries.some((x) => x.id === this.seriesTab)) this.seriesTab = allSeries[0]?.id ?? 'first_residents';
+    if (this.seriesTab !== 'lights' && !allSeries.some((x) => x.id === this.seriesTab)) this.seriesTab = allSeries[0]?.id ?? 'first_residents';
     const seriesDef = allSeries.find((x) => x.id === this.seriesTab);
     const seriesNo = allSeries.findIndex((x) => x.id === this.seriesTab) + 1;
     const series = Object.values(this.content.residents).filter((r) => r.series === this.seriesTab);
@@ -1720,8 +1771,17 @@ export class GameUI {
         if ((x.reward && p.complete && !p.claimed) || seriesMilestones(s, this.content, x.id).some((m) => m.claimable)) b.append(el('span', 'dot'));
         tabs.append(b);
       }
+      const lit = lights(s, this.content);
+      const b = button(`Lights ${lit.on}/${lit.total}`, `filter${this.seriesTab === 'lights' ? ' on' : ''}`, () => {
+        this.seriesTab = 'lights';
+        this.page.scrollTop = 0;
+        this.render();
+      });
+      if (talesReady(s, this.content, Date.now()).length || (lit.all && !s.flags.includes('seen:ending'))) b.append(el('span', 'dot'));
+      tabs.append(b);
       this.page.append(tabs);
     }
+    if (this.seriesTab === 'lights') return this.renderLights();
     if (allSeries.length <= 1) {
       // With several series the tabs already name each one and its count.
       const head = el('div', 'page-h');
@@ -1797,6 +1857,38 @@ export class GameUI {
     this.page.append(el('p', 'cabinet', ownedCount === series.length ? 'Series complete! Your display cabinet is ready.' : 'Complete the series to unlock its display cabinet.'));
   }
 
+  /** Every friend's light: whose story has been heard, who has more to tell, and the end of it all. */
+  private renderLights(): void {
+    const s = this.getState();
+    const all = lights(s, this.content);
+    const top = el('div', `lights-top${all.all ? ' all' : ''}`);
+    const words = el('div', 'grow');
+    words.append(
+      el('h2', '', all.all ? 'The house is glowing' : all.on ? `${all.on} of ${all.total} lights are on` : 'The light went out'),
+      el('p', '', all.all ? 'Momo can see it from across the bay.' : 'Every friend keeps a small piece of it. Hear a friend’s whole story, one part for each Bond level, and theirs comes back on.'),
+    );
+    top.append(words, button('The first letter', 'btn small', () => this.story.opening(undefined, true)));
+    if (all.all) top.append(button(s.flags.includes('seen:ending') ? 'Watch the ending' : 'Look up', 'btn small primary', () => this.story.ending(s.flags.includes('seen:ending'))));
+    this.page.append(top);
+    const grid = el('div', 'lights-grid');
+    for (const def of Object.values(this.content.residents)) {
+      const r = s.residents[def.id];
+      const tale = taleStatus(s, this.content, def.id, Date.now());
+      const b = el('button', `light-card${tale?.lit ? ' lit' : ''}${r ? '' : ' away'}${tale?.ready ? ' ready' : ''}`);
+      const img = el('img');
+      setPortrait(img, def, { silhouette: !r, decorated: r?.form === 'decorated', costume: r?.costume });
+      img.alt = r ? def.name : 'Not yet found';
+      b.append(img, el('b', '', r ? def.name : '???'), tale ? pips(tale.heard, tale.total) : el('span', 'light-note', `Level ${def.joinLevel}`));
+      if (tale?.ready) b.append(el('span', 'light-tell', 'Listen'));
+      b.addEventListener('click', () => {
+        if (tale && (tale.ready || tale.heard)) this.story.friend(def.id);
+        else this.openDetail(def.id);
+      });
+      grid.append(b);
+    }
+    this.page.append(grid);
+  }
+
   private openDetail(id: string): void {
     this.detailId = id;
     const s = this.getState();
@@ -1816,7 +1908,7 @@ export class GameUI {
     const wrap = el('div', 'profile');
     // Left: the portrait, with the story folded away under it.
     const left = el('div', 'profile-art card');
-    left.append(button('‹ Back', 'btn small back-btn', () => { this.detailId = null; this.aboutOpen = false; this.render(); }));
+    left.append(button('Back', 'btn small back-btn', () => { this.detailId = null; this.aboutOpen = false; this.render(); }));
     const img = el('img');
     setPortrait(img, def, { silhouette: !owned, decorated: owned?.form === 'decorated', costume: owned?.costume });
     img.alt = owned ? def.name : 'Not yet found';
@@ -1834,21 +1926,23 @@ export class GameUI {
     }
     if (owned) {
       const foot = el('div', 'profile-foot');
-      const about = button(`About ${def.name} ${this.aboutOpen ? '▴' : '▾'}`, 'btn small about-btn', () => { this.aboutOpen = !this.aboutOpen; this.render(); });
+      const about = button(`About ${def.name}`, 'btn small about-btn', () => { this.aboutOpen = !this.aboutOpen; this.render(); });
+      about.append(el('i', `chev${this.aboutOpen ? ' up' : ''}`));
       about.setAttribute('aria-expanded', String(this.aboutOpen));
       foot.append(about);
       if (s.residentOrder.length > 1) {
         // Leaf through the friends without going back to the Book.
-        const leaf = (glyph: string, name: string, by: number) => {
-          const b = button(glyph, 'btn small leaf', () => {
+        const leaf = (way: string, name: string, by: number) => {
+          const b = button('', 'btn small leaf', () => {
             const all = s.residentOrder;
             this.openDetail(all[(all.indexOf(id) + by + all.length) % all.length]!);
           });
+          b.append(el('i', `chev ${way}`));
           b.setAttribute('aria-label', name);
           return b;
         };
-        foot.prepend(leaf('‹', 'Previous friend', -1));
-        foot.append(leaf('›', 'Next friend', 1));
+        foot.prepend(leaf('left', 'Previous friend', -1));
+        foot.append(leaf('right', 'Next friend', 1));
       }
       left.append(foot);
     }
@@ -1892,7 +1986,13 @@ export class GameUI {
     const bondCell = el('span');
     bondCell.append(bondHearts(bond.level), document.createTextNode(bond.span ? ` ${bond.into}/${bond.span} to next` : ' Max'));
     fact(['icon_home_heart', '♥'], 'Bond', bondCell);
-    fact(['icon_form', '✦'], 'Form', owned.form === 'decorated' ? 'Decorated' : 'Original');
+    const tale = taleStatus(s, this.content, id, Date.now());
+    if (tale) {
+      const cell = el('span', 'fact-tale');
+      cell.append(pips(tale.heard, tale.total));
+      if (tale.ready || tale.heard) cell.append(button(tale.ready ? 'Listen' : 'Read again', `btn small${tale.ready ? ' primary' : ''}`, () => this.story.friend(id)));
+      fact(['icon_tab_nookbook', '…'], 'Story', cell);
+    }
     fact(['icon_tab_home', '⌂'], 'Lives in', this.homePicker(id, owned.room));
     const pets = this.companionPicker(id);
     if (pets) fact(['icon_companion', '🐾'], 'Companion', pets);
@@ -1920,7 +2020,7 @@ export class GameUI {
       acts.append(box);
     }
     if (visibleCostumes(this.content, id).length) {
-      acts.append(iconButton('icon_costumes', '👚', 'Costumes ›', 'btn costumes-btn', () => { this.shop.open('costumes', { resident: id }); this.setTab('shop'); }));
+      acts.append(iconButton('icon_costumes', '👚', 'Costumes', 'btn costumes-btn', () => { this.shop.open('costumes', { resident: id }); this.setTab('shop'); }));
     }
     cols.append(acts);
     right.append(cols);
@@ -1934,27 +2034,22 @@ export class GameUI {
     const owned = Object.keys(s.companions);
     if (!owned.length) return null;
     const current = companionOf(s, id);
-    const select = el('select', 'pick');
-    const none = el('option', '', 'None');
-    none.value = '';
-    select.append(none);
-    for (const pet of owned) {
-      const def = this.content.companions[pet];
-      if (!def) continue;
-      const with_ = s.companions[pet]?.residentId;
-      const note = with_ && with_ !== id ? ` (with ${this.content.residents[with_]?.name})` : '';
-      const opt = el('option', '', `${def.name}${note}`);
-      opt.value = pet;
-      opt.selected = pet === current;
-      select.append(opt);
-    }
-    if (!current) none.selected = true;
-    select.addEventListener('change', () => {
-      select.blur();
-      if (select.value) this.run({ type: 'assign_companion', companionId: select.value, residentId: id });
-      else if (current) this.run({ type: 'assign_companion', companionId: current, residentId: null });
+    const faceOf = (pet: string) => artUrl(`pet_${pet}_idle`);
+    return choiceButton({
+      title: `Who follows ${this.content.residents[id]?.name}?`,
+      value: current ?? '',
+      choices: [
+        { value: '', label: 'Nobody' },
+        ...owned.filter((pet) => this.content.companions[pet]).map((pet) => {
+          const with_ = s.companions[pet]?.residentId;
+          return { value: pet, label: this.content.companions[pet]!.name, note: with_ && with_ !== id ? `with ${this.content.residents[with_]?.name}` : undefined, art: faceOf(pet) };
+        }),
+      ],
+      pick: (pet) => {
+        if (pet) this.run({ type: 'assign_companion', companionId: pet, residentId: id });
+        else if (current) this.run({ type: 'assign_companion', companionId: current, residentId: null });
+      },
     });
-    return select;
   }
 
   // ---------- Arcade hooks ----------
@@ -1994,24 +2089,21 @@ export class GameUI {
 
   private homePicker(id: string, current: string): HTMLElement {
     const s = this.getState();
-    const select = el('select', 'pick');
-    for (const roomId of this.content.roomOrder) {
-      if (!isRoomOpen(s, this.content, roomId)) continue;
-      const count = residentsInRoom(s, roomId).length;
-      const full = roomId !== current && count >= this.content.rules.maxResidentsPerRoom;
-      const opt = el('option', '', `${this.content.rooms[roomId]!.name} (${count}/${this.content.rules.maxResidentsPerRoom})${full ? ' · swap' : ''}`);
-      opt.value = roomId;
-      opt.selected = roomId === current;
-      select.append(opt);
-    }
-    select.addEventListener('change', () => {
-      const to = select.value;
-      select.blur();
-      if (residentsInRoom(this.getState(), to).length < this.content.rules.maxResidentsPerRoom) this.run({ type: 'move_resident', residentId: id, roomId: to });
-      else this.askSwap(id, to);
-      this.render();
+    const most = this.content.rules.maxResidentsPerRoom;
+    return choiceButton({
+      title: `Where should ${this.content.residents[id]?.name} live?`,
+      value: current,
+      choices: this.content.roomOrder.filter((roomId) => isRoomOpen(s, this.content, roomId)).map((roomId) => {
+        const count = residentsInRoom(s, roomId).length;
+        const room = this.content.rooms[roomId]!;
+        return { value: roomId, label: room.name, note: roomId === current ? 'lives here' : count >= most ? 'full: trade places' : `${count} of ${most} here`, art: artUrl(`room_${room.theme}_background`) };
+      }),
+      pick: (to) => {
+        if (residentsInRoom(this.getState(), to).length < most) this.run({ type: 'move_resident', residentId: id, roomId: to });
+        else this.askSwap(id, to);
+        this.render();
+      },
     });
-    return select;
   }
 
   /** A full room: choose who trades places. */
@@ -2119,15 +2211,12 @@ export class GameUI {
     if (!owned.includes(this.tripResident)) this.tripResident = owned[0] ?? '';
     const pickRow = el('div', 'spot-row');
     pickRow.append(el('span', 'grow', 'Who goes?'));
-    const select = el('select', 'pick');
-    for (const id of owned) {
-      const opt = el('option', '', this.content.residents[id]!.name);
-      opt.value = id;
-      opt.selected = id === this.tripResident;
-      select.append(opt);
-    }
-    select.addEventListener('change', () => { this.tripResident = select.value; select.blur(); });
-    pickRow.append(select);
+    pickRow.append(choiceButton({
+      title: 'Who goes exploring?',
+      value: this.tripResident,
+      choices: owned.map((id) => this.friendChoice(id)),
+      pick: (id) => { this.tripResident = id; this.render(); },
+    }));
     card.append(pickRow);
     for (const route of Object.values(this.content.expeditions)) {
       const row = el('div', 'spot-row');
@@ -2192,19 +2281,12 @@ export class GameUI {
     if (bakers.length) {
       const pickRow = el('div', 'spot-row');
       pickRow.append(el('span', 'grow', 'Who helps?'));
-      const select = el('select', 'pick');
-      const none = el('option', '', 'Nobody');
-      none.value = '';
-      none.selected = this.bakerPick === '';
-      select.append(none);
-      for (const id of bakers) {
-        const opt = el('option', '', this.content.residents[id]!.name);
-        opt.value = id;
-        opt.selected = id === this.bakerPick;
-        select.append(opt);
-      }
-      select.addEventListener('change', () => { this.bakerPick = select.value; select.blur(); this.render(); });
-      pickRow.append(select);
+      pickRow.append(choiceButton({
+        title: 'Who helps at the oven?',
+        value: this.bakerPick,
+        choices: [{ value: '', label: 'Nobody' }, ...bakers.map((id) => this.friendChoice(id))],
+        pick: (id) => { this.bakerPick = id; this.render(); },
+      }));
       card.append(pickRow);
     } else {
       card.append(el('p', 'muted', 'A Teatime Friend can help at the oven for extra Treats.'));

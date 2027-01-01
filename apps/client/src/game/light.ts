@@ -76,6 +76,27 @@ function glowTexture(scene: Phaser.Scene): string {
   return GLOW_KEY;
 }
 
+/** A friend's light: a bright heart with a soft warm halo. */
+function sparkTexture(scene: Phaser.Scene): string {
+  const key = 'light_spark';
+  if (scene.textures.exists(key)) return key;
+  const size = 96;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const g = canvas.getContext('2d')!;
+  const fade = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  fade.addColorStop(0, 'rgba(255,252,236,1)');
+  fade.addColorStop(0.09, 'rgba(255,244,205,1)');
+  fade.addColorStop(0.16, 'rgba(255,214,130,0.62)');
+  fade.addColorStop(0.42, 'rgba(255,186,92,0.2)');
+  fade.addColorStop(1, 'rgba(255,170,80,0)');
+  g.fillStyle = fade;
+  g.fillRect(0, 0, size, size);
+  scene.textures.addCanvas(key, canvas);
+  return key;
+}
+
 interface Lamp {
   image: Phaser.GameObjects.Image;
   strength: number;
@@ -93,6 +114,10 @@ export class RoomLight {
   private readonly tint: Phaser.GameObjects.Rectangle;
   private lamps: Lamp[] = [];
   private flies: Firefly[] = [];
+  /** One small light for every friend whose whole story has been heard, drifting under the ceiling. */
+  private lights: Firefly[] = [];
+  private lit = 0;
+  private place: { l: RoomLayout; outdoors: boolean } | null = null;
   private now: Daylight = daylightAt(12);
   private t = 0;
   private shown = true;
@@ -107,6 +132,7 @@ export class RoomLight {
 
   /** Rebuild for this room: called when furniture, the room or its size changes. */
   layout(l: RoomLayout, placements: readonly Placement[], drawn: ReadonlyMap<string, DrawnItem>, outdoors: boolean): void {
+    this.place = { l, outdoors };
     this.tint.setPosition(l.ox, l.wallTop).setSize(l.width, l.wallH + l.floorH);
     for (const x of this.lamps) x.image.destroy();
     this.lamps = [];
@@ -127,6 +153,29 @@ export class RoomLight {
         const image = this.scene.add.image(0, 0, glowTexture(this.scene)).setDisplaySize(l.cw * 0.42, l.cw * 0.42).setTint(0xf3f59a).setBlendMode(Phaser.BlendModes.ADD).setDepth(TINT_DEPTH + 2);
         this.flies.push({ image, x: l.ox + l.width * (0.08 + (0.84 * ((i * 0.37) % 1))), y: l.floorTop + l.floorH * (0.05 + 0.7 * ((i * 0.61) % 1)), phase: i * 1.9 });
       }
+    }
+    this.hangLights();
+    this.apply();
+  }
+
+  /** How many friends' lights are on. */
+  setLights(count: number): void {
+    if (count === this.lit) return;
+    this.lit = count;
+    this.hangLights();
+  }
+
+  private hangLights(): void {
+    for (const f of this.lights) f.image.destroy();
+    this.lights = [];
+    if (!this.place) return;
+    const { l, outdoors } = this.place;
+    const rows = outdoors ? 0.2 : 0.16;
+    for (let i = 0; i < this.lit; i++) {
+      // Spread along the whole wall from the first one on, so a few lights never bunch up in a corner.
+      const t = (0.5 + i * 0.618034) % 1;
+      const image = this.scene.add.image(0, 0, sparkTexture(this.scene)).setDisplaySize(l.cw * 0.62, l.cw * 0.62).setBlendMode(Phaser.BlendModes.ADD).setDepth(TINT_DEPTH + 3);
+      this.lights.push({ image, x: l.ox + l.width * (0.04 + 0.92 * t), y: l.wallTop + l.wallH * (rows + 0.13 * Math.sin(i * 2.4)), phase: i * 1.3 });
     }
     this.apply();
   }
@@ -149,11 +198,18 @@ export class RoomLight {
     for (const f of this.flies) {
       f.image.setVisible(this.shown && this.now.night).setPosition(f.x, f.y).setAlpha(0.6);
     }
+    for (const f of this.lights) f.image.setVisible(this.shown).setPosition(f.x, f.y).setAlpha(this.now.lamps > 0.3 ? 0.95 : 0.8);
   }
 
   update(dtMs: number): void {
-    if (!this.shown || this.now.lamps <= 0.01 || this.still()) return;
+    if (!this.shown || this.still() || (this.now.lamps <= 0.01 && !this.lights.length)) return;
     this.t += Math.min(dtMs, 100) / 1000;
+    for (const f of this.lights) {
+      const a = this.t * 0.5 + f.phase;
+      const reach = f.image.displayWidth;
+      f.image.setPosition(f.x + Math.sin(a * 0.7) * reach * 0.22, f.y + Math.sin(a) * reach * 0.16).setAlpha((this.now.lamps > 0.3 ? 0.9 : 0.75) + 0.1 * Math.sin(this.t * 1.3 + f.phase));
+    }
+    if (this.now.lamps <= 0.01) return;
     // A slow, small breath rather than a flicker.
     for (const x of this.lamps) x.image.setAlpha(x.strength * this.now.lamps * (0.93 + 0.07 * Math.sin(this.t * 1.6 + x.phase)));
     if (!this.now.night) return;

@@ -1,3 +1,4 @@
+import { TALES } from './tales';
 import type {
   ArcadeGameDef,
   ArcadeGameId,
@@ -655,6 +656,7 @@ export const content: Content = {
   },
   series: [{ id: SERIES_1, name: 'First Residents', milestones: SERIES_1_MILESTONES }],
   friends: friendRules,
+  tales: TALES,
   roomOrder: [LIVING_ROOM_ID, SUNROOM_ID, YARD_ID],
   rules: { heartsPerNewResident: 5, heartsPerFirstCraft: 2, maxCopiesCounted: 2, maxActiveResidents: 4, maxResidentsPerRoom: 4, threadPerStamp: 10, dayOffsetMs: 0 },
   starter: {
@@ -682,6 +684,8 @@ export const content: Content = {
 
 export { SERIES_2, KITCHEN_ID, TEA_GARDEN_ID, withSeries2 } from './series2';
 import { withSeries2 } from './series2';
+export { CREDITS, ENDING, LAST_LETTER, OPENING, TALES, type Chapter } from './tales';
+export { NOTES, SUNDAY_LETTERS, VOICES, type Voice } from './voices';
 export { FRIEND_SKILL, SERIES_1_MILESTONES, friendRules } from './friends';
 
 /**

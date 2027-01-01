@@ -172,7 +172,7 @@ export function deserialize(text: string, content: Content): GameState {
     for (const [id, r] of Object.entries(rawResidents)) {
       if (!content.residents[id] || !r) continue;
       const room = typeof r.room === 'string' && content.rooms[r.room] ? r.room : content.roomOrder[0]!;
-      residents[id] = { bondXp: nonNegInt(r.bondXp), form: r.form === 'decorated' ? 'decorated' : 'original', lastPlayAt: num(r.lastPlayAt), playsToday: Math.min(content.bond.playsPerDay, nonNegInt(r.playsToday)), room, costume: typeof r.costume === 'string' ? r.costume : null, treatDay: nonNegInt(r.treatDay) };
+      residents[id] = { bondXp: nonNegInt(r.bondXp), form: r.form === 'decorated' ? 'decorated' : 'original', lastPlayAt: num(r.lastPlayAt), playsToday: Math.min(content.bond.playsPerDay, nonNegInt(r.playsToday)), room, costume: typeof r.costume === 'string' ? r.costume : null, treatDay: nonNegInt(r.treatDay), ...(num(r.toldAt) > 0 ? { toldAt: num(r.toldAt) } : {}) };
     }
   } else {
     Object.assign(residents, fresh.residents);

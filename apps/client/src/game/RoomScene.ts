@@ -1,5 +1,5 @@
 import * as Phaser from 'phaser';
-import { blockedGrid, companionOf, effectiveRoom, isRoomOpen, playReadyAt, playsLeftToday, residentsAtHome, validatePlacement, type Cell, type FurnitureDef, type GameEvent, type PlacementError, type Placement } from '@nooklings/core';
+import { blockedGrid, companionOf, effectiveRoom, isRoomOpen, lights, playReadyAt, playsLeftToday, residentsAtHome, taleStatus, validatePlacement, type Cell, type FurnitureDef, type GameEvent, type PlacementError, type Placement } from '@nooklings/core';
 import type { GameStore } from '../store';
 import { artUrl, charKey, hasArt, type Pose } from '../assets';
 import { succulentInPot } from '../garden/succulentArt';
@@ -9,6 +9,8 @@ import { drawFurniture, type DrawnItem } from './art';
 import { computeLayout, floorCellAt, wallSlotAt, type RoomLayout } from './layout';
 import { Companion } from './companion';
 import { RoomLight } from './light';
+import { linesFor, pickLine, voiceOf, type Moment } from './lines';
+import { Bubble, StoryMark } from './talk';
 import { Resident, type ResidentStatus, type World } from './resident';
 
 export interface PendingEdit {
@@ -34,6 +36,8 @@ export interface SceneCallbacks {
   onError(error: string): void;
   /** The player tapped a friend who wanted to play. */
   onPlay(residentId: string): void;
+  /** The player tapped the speech marks over a friend with a story to tell. */
+  onStory(residentId: string): void;
   /** How much of the first room has been downloaded (0..1); 1 once it is on screen. */
   onProgress(share: number): void;
 }
@@ -44,6 +48,8 @@ const POSES: Pose[] = ['idle', 'walk', 'walk2', 'sit', 'sleep', 'happy'];
 const WISH_MS = 14_000;
 const WISH_PAUSE_MS: [number, number] = [9_000, 18_000];
 const WISH_KEY = 'icon_home_heart';
+/** The pause before somebody says something to nobody in particular. */
+const ASIDE_PAUSE_MS: [number, number] = [16_000, 34_000];
 
 export class RoomScene extends Phaser.Scene {
   private store!: GameStore;
@@ -61,6 +67,8 @@ export class RoomScene extends Phaser.Scene {
   private hiding = false;
   private claims = new Map<string, string>();
   private roomImage!: Phaser.GameObjects.Image;
+  /** The same room, wider and in shadow, so the picture carries on to the edges of the screen. */
+  private roomBeyond!: Phaser.GameObjects.Image;
   private blocked: boolean[][] = [];
   private buildMode = false;
   private pending: PendingEdit | null = null;
@@ -78,6 +86,15 @@ export class RoomScene extends Phaser.Scene {
   private firstShown = false;
   private wish: { id: string; until: number; image: Phaser.GameObjects.Image } | null = null;
   private nextWishAt = 4_000;
+  private bubble!: Bubble;
+  private nextAsideAt = 9_000;
+  /** The last thing each friend said, so they do not say it twice running. */
+  private lastLine = new Map<string, string>();
+  private storyMark: StoryMark | null = null;
+  private tellerId: string | null = null;
+  private tellerCheck = 0;
+  /** The opening or another full-screen story is in front of the room. */
+  private hushed = false;
   private unsubscribe?: () => void;
 
   constructor() {
@@ -109,6 +126,7 @@ export class RoomScene extends Phaser.Scene {
     if (roomId === this.roomId || !this.store.content.rooms[roomId]) return;
     this.cancelPending();
     this.endWish();
+    this.bubble?.hush();
     for (const r of this.residents) r.container.destroy();
     this.residents = [];
     this.claims.clear();
@@ -229,6 +247,7 @@ export class RoomScene extends Phaser.Scene {
 
   create(): void {
     this.cameras.main.setBackgroundColor(BG);
+    this.roomBeyond = this.add.image(0, 0, '__DEFAULT').setOrigin(0, 0).setDepth(-1).setTint(0x5d4660).setVisible(false);
     this.roomGfx = this.add.graphics().setDepth(0);
     this.roomImage = this.add.image(0, 0, '__DEFAULT').setOrigin(0, 0).setDepth(1).setVisible(false);
     this.gridGfx = this.add.graphics().setDepth(12);
@@ -236,6 +255,8 @@ export class RoomScene extends Phaser.Scene {
     this.layout = computeLayout(this.fullRoom, this.scale.width, this.scale.height);
     this.blocked = blockedGrid(this.room, this.placements, this.store.content);
     this.light = new RoomLight(this, gentleMotion);
+    this.light.setLights(this.lightsOn());
+    this.bubble = new Bubble(this, () => this.px);
 
     this.watchLoader();
     // One slow picture must not keep the player out.
@@ -268,6 +289,7 @@ export class RoomScene extends Phaser.Scene {
     this.lightCheck += delta;
     if (this.lightCheck > 30_000) this.followClock();
     this.updateWish(now, delta);
+    this.updateTalk(now);
     if (this.selection.kind === 'resident') {
       const sel = this.selection;
       const r = this.residents.find((x) => x.def.id === sel.id);
@@ -284,6 +306,11 @@ export class RoomScene extends Phaser.Scene {
     const hour = this.hourOverride ?? d.getHours() + d.getMinutes() / 60;
     this.light.setHour(prefs().daylight === false ? null : hour);
     sound.setScene(this.fullRoom.walls === false ? 'outdoors' : 'home', hour >= 20 || hour < 6);
+  }
+
+  /** How many friends' lights are on, for the ones that float under the ceiling. */
+  private lightsOn(): number {
+    return lights(this.store.state, this.store.content).on;
   }
 
   /** Development only: look at the room at another hour. */
@@ -309,7 +336,7 @@ export class RoomScene extends Phaser.Scene {
     }
     if (now < this.nextWishAt || this.hiding || this.buildMode || !this.firstShown || !this.textures.exists(WISH_KEY)) return;
     this.nextWishAt = now + 3000;
-    const ready = this.residents.filter((r) => r.status !== 'Sleeping' && r.status !== 'Chatting' && this.canPlay(r.def.id));
+    const ready = this.residents.filter((r) => r.status !== 'Sleeping' && r.status !== 'Chatting' && r.def.id !== this.storyMark?.id && r.def.id !== this.bubble.speaker && this.canPlay(r.def.id));
     const pick = ready[Math.floor(Math.random() * ready.length)];
     if (!pick) return;
     this.wish = { id: pick.def.id, until: now + WISH_MS, image: this.add.image(0, 0, WISH_KEY).setDepth(4500) };
@@ -328,6 +355,69 @@ export class RoomScene extends Phaser.Scene {
     this.nextWishAt = this.time.now + Phaser.Math.Between(...WISH_PAUSE_MS);
   }
 
+  // ---------- talking ----------
+
+  /** One CSS pixel, in canvas pixels. */
+  private get px(): number {
+    return 1 / (this.scale.zoom || 1);
+  }
+
+  private get hour(): number {
+    return this.hourOverride ?? new Date().getHours();
+  }
+
+  /** Have a friend in this room say something that fits the moment. */
+  speakUp(id: string, moment: Moment): void {
+    const r = this.residents.find((x) => x.def.id === id);
+    if (!r || this.hiding || this.buildMode || this.hushed || !this.awake) return;
+    const line = pickLine(
+      linesFor(id, moment, { state: this.store.state, content: this.store.content, hour: this.hour, here: this.residentIds.filter((x) => x !== id), asleep: r.status === 'Sleeping' }),
+      this.lastLine.get(id),
+    );
+    if (line) this.showLine(r, line);
+  }
+
+  private showLine(r: Resident, line: string): number {
+    this.lastLine.set(r.def.id, line);
+    if (this.wish?.id === r.def.id) this.endWish();
+    r.clearEmote();
+    this.nextAsideAt = Math.max(this.nextAsideAt, this.time.now + ASIDE_PAUSE_MS[0]);
+    return this.bubble.say(r, line, this.time.now);
+  }
+
+  /** A full-screen story is showing: nobody talks over it. */
+  setHushed(on: boolean): void {
+    this.hushed = on;
+    if (on) this.bubble?.hush();
+  }
+
+  private updateTalk(now: number): void {
+    const calm = !this.hiding && !this.buildMode && !this.hushed;
+    if (!calm && this.bubble.speaker) this.bubble.hush();
+    this.bubble.update(now);
+    // Speech marks over the first friend here with a story, unless they are busy talking.
+    if (now >= this.tellerCheck) {
+      this.tellerCheck = now + 400;
+      this.tellerId = this.residents.find((r) => taleStatus(this.store.state, this.store.content, r.def.id, Date.now())?.ready)?.def.id ?? null;
+    }
+    const teller = calm && this.tellerId ? this.residents.find((r) => r.def.id === this.tellerId) : undefined;
+    if (this.storyMark && this.storyMark.id !== teller?.def.id) {
+      this.storyMark.destroy();
+      this.storyMark = null;
+    }
+    if (teller) {
+      this.storyMark ??= new StoryMark(this, teller.def.id);
+      this.storyMark.setVisible(this.bubble.speaker !== teller.def.id);
+      this.storyMark.follow(teller, now, this.px);
+      if (this.wish?.id === teller.def.id) this.endWish();
+    }
+    if (!calm || now < this.nextAsideAt || !this.firstShown || this.bubble.speaker) return;
+    this.nextAsideAt = now + Phaser.Math.Between(...ASIDE_PAUSE_MS);
+    const up = this.residents.filter((r) => r.status !== 'Sleeping' && r.status !== 'Chatting' && r.def.id !== this.storyMark?.id);
+    const pick = up[Math.floor(Math.random() * up.length)];
+    if (pick) this.speakUp(pick.def.id, 'aside');
+  }
+
   // ---------- public API used by the UI ----------
 
   /** Nobody and nothing is selected any more (the player went to another page). */
@@ -341,6 +431,7 @@ export class RoomScene extends Phaser.Scene {
     if (!r) return false;
     r.poke(this.time.now);
     sound.voice(id, r.status === 'Sleeping' ? 'sleepy' : 'happy');
+    this.speakUp(id, 'tap');
     this.select({ kind: 'resident', id, status: r.status });
     return true;
   }
@@ -354,6 +445,7 @@ export class RoomScene extends Phaser.Scene {
   welcome(id: string): void {
     const r = this.residents.find((x) => x.def.id === id);
     r?.enterFrom(this.room.door, this.world(), this.time.now);
+    if (r) this.speakUp(id, 'hello');
   }
 
   /** Rest while the room is out of sight (another page, or an Arcade game over it): saves battery. */
@@ -484,7 +576,17 @@ export class RoomScene extends Phaser.Scene {
       others: (id) => (this.hiding ? [] : this.residents.filter((r) => r.def.id !== id)),
       night: this.light.night,
       speak: (id, feeling) => {
-        if (!this.hiding && this.awake) sound.voice(id, feeling, feeling === 'chat' ? 0.4 : 1);
+        if (!this.hiding && this.awake && !this.hushed) sound.voice(id, feeling, feeling === 'chat' ? 0.4 : 1);
+      },
+      quiet: () => !this.bubble.speaker && !this.buildMode && !this.hushed,
+      chatLine: (id, withId, part) => {
+        const r = this.residents.find((x) => x.def.id === id);
+        const v = voiceOf(id);
+        // The player's own taps come first: a chat never talks over an answer to them.
+        if (!r || !v || this.buildMode || this.hushed || (this.bubble.speaker && this.bubble.speaker !== withId && this.bubble.speaker !== id)) return;
+        const lines = part === 'answers' ? v.re : v.say;
+        const line = pickLine(lines, this.lastLine.get(id));
+        if (line) this.showLine(r, line);
       },
     };
   }
@@ -493,6 +595,7 @@ export class RoomScene extends Phaser.Scene {
     this.cameras.main.setSize(size.width, size.height);
     this.layout = computeLayout(this.fullRoom, size.width, size.height);
     for (const r of this.residents) r.setLayout(this.layout);
+    this.bubble?.hush();
     this.redrawAll();
   }
 
@@ -549,6 +652,8 @@ export class RoomScene extends Phaser.Scene {
     this.fetchArt();
     this.redrawFurniture();
     this.ensureSucculentTextures();
+    this.light.setLights(this.lightsOn());
+    this.tellerCheck = 0;
     const now = this.time.now;
     const entering = events.find((e) => e.type === 'resident_joined' || e.type === 'resident_moved' || e.type === 'expedition_done');
     this.syncResidents(entering && 'residentId' in entering ? entering.residentId : null);
@@ -564,7 +669,12 @@ export class RoomScene extends Phaser.Scene {
     }
     for (const e of events) {
       if (e.type === 'placed') for (const r of this.residents) r.react('♥', now);
-      if (e.type === 'played') this.residents.find((r) => r.def.id === e.residentId)?.react(e.bondUp ? '♥♥' : '♥', now);
+      if (e.type === 'played') {
+        this.residents.find((r) => r.def.id === e.residentId)?.react(e.bondUp ? '♥♥' : '♥', now);
+        this.speakUp(e.residentId, 'play');
+      }
+      if (e.type === 'treat_given') this.speakUp(e.residentId, 'treat');
+
       if (e.type === 'form_upgraded') this.residents.find((r) => r.def.id === e.residentId)?.react('✦', now);
     }
   }
@@ -670,11 +780,13 @@ export class RoomScene extends Phaser.Scene {
     const l = this.layout;
     const room = this.fullRoom;
     g.clear();
-    const frame = Math.max(6, l.cw * 0.18);
+    const frame = Math.max(4, l.cw * 0.11);
+    this.roomBeyond.setVisible(false);
     g.fillStyle(room.walls === false ? 0x5d7a45 : 0x6d4b33, 1).fillRoundedRect(l.ox - frame, l.wallTop - frame, l.width + frame * 2, l.wallH + l.floorH + frame * 2, 10);
     const bgKey = `room_${room.theme}_background`;
     if (this.textures.exists(bgKey)) {
       this.roomImage.setTexture(bgKey).setPosition(l.ox, l.wallTop).setDisplaySize(l.width, l.wallH + l.floorH).setVisible(true);
+      this.roomBeyond.setTexture(bgKey).setPosition(0, 0).setDisplaySize(this.scale.width, this.scale.height).setVisible(true);
       this.drawLocks();
       return;
     }
@@ -829,6 +941,11 @@ export class RoomScene extends Phaser.Scene {
   private onPointerDown(pointer: Phaser.Input.Pointer): void {
     const { x, y } = pointer;
     if (!this.buildMode) {
+      if (this.storyMark?.hit(x, y, this.px)) {
+        sound.buzz(8);
+        this.cb.onStory(this.storyMark.id);
+        return;
+      }
       const hit = this.hitTest(x, y);
       if (hit.kind === 'resident') {
         const r = this.residents.find((q) => q.def.id === hit.id);
@@ -840,6 +957,7 @@ export class RoomScene extends Phaser.Scene {
           this.cb.onPlay(hit.id);
           return;
         }
+        this.speakUp(hit.id, 'tap');
       }
       this.select(hit);
       return;

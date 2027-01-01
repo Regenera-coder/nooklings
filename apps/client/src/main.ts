@@ -8,6 +8,7 @@ import { cloudCard } from './save/cloudCard';
 import { LocalSaveStore, WatchedSaveStore } from './save/saveStore';
 import { sound } from './sound/sound';
 import { GameStore, isFreshGame } from './store';
+import { Title } from './title';
 import { GameUI } from './ui/ui';
 import './style.css';
 
@@ -29,6 +30,10 @@ async function start(): Promise<void> {
   const saves = new WatchedSaveStore(local);
   const store = new GameStore(content, saves, local);
   sound.install();
+  const title = new Title(() => ui.begin());
+  title.dress(store.state, content);
+  // The room writes speech bubbles on its canvas, which cannot wait for a font the way the page can.
+  void document.fonts?.load('16px "Patrick Hand"').catch(() => undefined);
   const stage = document.getElementById('stage')!;
   let scene: RoomScene | null = null;
 
@@ -73,7 +78,11 @@ async function start(): Promise<void> {
     onPending: (edit) => ui.onPending(edit),
     onError: (msg) => { ui.toast(msg); sound.play('no'); },
     onPlay: (id) => ui.playWith(id),
-    onProgress: (share) => showProgress(share),
+    onStory: (id) => ui.listenTo(id),
+    onProgress: (share) => {
+      title.progress(share);
+      if (share >= 1) settled();
+    },
   };
   local.onTrouble = () => ui.toast('This phone has no room left to save the game. Free up some storage so you do not lose progress.', 8000, 'now');
   // It may have been full from the start, before anyone was listening.
@@ -158,22 +167,18 @@ function safeStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
   };
 }
 
-// ---------- opening screen ----------
+// ---------- once the game is up ----------
 
-const opening = document.getElementById('opening');
-const openingBar = document.getElementById('opening-bar');
-
-/** Fill the bar as the first room's pictures arrive, then lift the opening screen away. */
-function showProgress(share: number): void {
-  if (openingBar) openingBar.style.width = `${Math.round(8 + share * 92)}%`;
-  if (share < 1 || !opening || opening.classList.contains('done')) return;
-  opening.classList.add('done');
+/** The first room is on screen: forget any failed starts, and keep the game for offline play. */
+let isSettled = false;
+function settled(): void {
+  if (isSettled) return;
+  isSettled = true;
   try {
     sessionStorage.removeItem('momolumi.tries');
   } catch {
     /* ignore */
   }
-  window.setTimeout(() => opening.remove(), 600);
   keepForOffline();
 }
 
@@ -189,7 +194,7 @@ function keepForOffline(): void {
     .then(() => navigator.serviceWorker.ready)
     .then((reg) => {
       const loaded = performance.getEntriesByType('resource').map((r) => r.name).filter((u) => u.startsWith(`${location.origin}${import.meta.env.BASE_URL}assets/`));
-      reg.active?.postMessage({ type: 'keep', art: allArtUrls().map((u) => new URL(u, location.href).href), code: loaded.filter((u) => /\.(js|css)$/.test(u)), fetchAll: !saving });
+      reg.active?.postMessage({ type: 'keep', art: allArtUrls().map((u) => new URL(u, location.href).href), code: loaded.filter((u) => /\.(js|css|woff2)$/.test(u)), fetchAll: !saving });
     })
     .catch(() => undefined);
 }

@@ -59,6 +59,8 @@ import {
   happyFriends,
   happyGiftAmount,
   seriesMilestones,
+  taleStatus,
+  toldFlag,
 } from './progress';
 import type { ArcadeGameId, Content, Cost, GameState, GardenToolId, ParcelKind, ParcelRecord, Placement } from './types';
 
@@ -81,6 +83,8 @@ export type Command =
   | { id: string; type: 'play'; residentId: string; at: number }
   | { id: string; type: 'upgrade_form'; residentId: string }
   | { id: string; type: 'set_flag'; flag: string }
+  /** Listen to the next part of a friend's story. */
+  | { id: string; type: 'hear_chapter'; residentId: string; chapter: number; at: number }
   | { id: string; type: 'buy_room'; roomId: string; kind: 'open' | 'expand' }
   | { id: string; type: 'gather'; spotId: string; at: number }
   | { id: string; type: 'start_expedition'; routeId: string; residentId: string; at: number }
@@ -148,6 +152,7 @@ export type CommandError =
   | 'unknown_species'
   | 'unknown_pot'
   | 'nothing_new'
+  | 'bond_too_low'
   | 'home_full';
 
 export type GameEvent =
@@ -196,6 +201,8 @@ export type GameEvent =
   | { type: 'resident_waiting'; residentId: string }
   | { type: 'happy_gifts'; residents: string[]; reward: Cost }
   | { type: 'series_milestone'; seriesId: string; count: number; reward: Cost }
+  /** `lit`: that was the last part, and this friend's light is on again. */
+  | { type: 'chapter_heard'; residentId: string; chapter: number; lit: boolean }
   | { type: 'hearts'; amount: number }
   | { type: 'level_up'; level: number };
 
@@ -205,7 +212,7 @@ export type CommandResult =
 
 const MAX_REMEMBERED_COMMANDS = 64;
 const MAX_PARCEL_LOG = 50;
-const FLAG_PATTERN = /^viewed:[a-z_]+$/;
+const FLAG_PATTERN = /^(viewed|seen):[a-z_]+$/;
 
 type Draft = { state: GameState; events: GameEvent[] };
 
@@ -1016,6 +1023,17 @@ function run(state: GameState, cmd: Command, content: Content): { ok: true; stat
       }
       d.state = { ...state, companions };
       d.events.push({ type: 'companion_assigned', companionId: cmd.companionId, residentId: cmd.residentId });
+      return done();
+    }
+
+    case 'hear_chapter': {
+      const tale = taleStatus(state, content, cmd.residentId, cmd.at);
+      if (!tale) return fail(content.residents[cmd.residentId] ? 'not_owned' : 'unknown_resident');
+      if (cmd.chapter < tale.heard + 1) return done(); // heard before: nothing changes
+      if (!Number.isFinite(cmd.at) || tale.tomorrow) return fail('daily_limit');
+      if (!tale.ready || cmd.chapter !== tale.heard + 1) return fail('bond_too_low');
+      d.state = { ...state, residents: { ...state.residents, [cmd.residentId]: { ...state.residents[cmd.residentId]!, toldAt: cmd.at } }, flags: [...state.flags, toldFlag(cmd.residentId, cmd.chapter)] };
+      d.events.push({ type: 'chapter_heard', residentId: cmd.residentId, chapter: cmd.chapter, lit: cmd.chapter === tale.total });
       return done();
     }
 

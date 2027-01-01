@@ -2,6 +2,33 @@
 
 Labels: **Implemented** (in the code and tested) · **Placeholder** (works, but stands in for final content) · **Planned** (not built).
 
+## 0.20.0 — A beginning, a middle and an end (2 Jan 2027)
+
+The game had no opening, no ending and twenty friends who never said a word. It now tells one story from the title screen to the credits, and the name means something: *momolumi* is the small light a home makes when everyone in it is loved.
+
+### New
+- **Title screen** with the garden and the player's own friends, by day or by night. The first tap also starts the music. (`title.ts`, `index.html`)
+- **The opening:** four short pages and a letter, then the front door. Shown once to everyone, including existing players; it can be skipped, and read again from the Book.
+- **Friends talk.** Every friend has their own lines for being tapped, played with, fed, woken, for morning and night, for a room they love and for particular friends. Two friends who meet have a short chat in words. (`content/voices.ts`, `game/lines.ts`, `game/talk.ts`)
+- **A story for each friend,** in five parts, one for each Bond level and at most one a day each. Three dots over a friend mean there is a new part. Bond had no purpose after the Decorated look; now it does. (`content/tales.ts`, command `hear_chapter`)
+- **Twenty lights.** A friend's last part puts their light back on: it floats under the ceiling of every room and shows in the Book's new Lights tab. At the last Home Level the top bar counts lights instead of Hearts.
+- **The ending,** once all twenty are lit: everyone together, a letter, and credits. Play goes on afterwards, and Momo writes on Sundays.
+- The daily gift comes from a different friend each day, with a note.
+
+### Home screen
+- The room is clear: Research and Build sit in the bottom row, Ready starts folded, and the picture carries on to the edges of the screen.
+- Tapping a friend opens a bar along the bottom instead of a side panel, so the room no longer shrinks and the friend stays in view.
+- Messages appear at the top in the game's own style instead of a dark box over the page.
+
+### Look
+- The game's own lettering (Fredoka, Nunito and Patrick Hand, all open licence, 98 KB, kept offline). Android phones were showing plain Roboto.
+- The phone's grey dropdowns are now cards with pictures (where a friend lives, companions, who explores, who bakes).
+
+### Saves
+- No new save version. Parts heard are flags, and `toldAt` on a friend is optional. Older saves open with every story still to hear.
+
+Tests: 251.
+
 ## 0.19.0 — Sound, livelier rooms, quick start, safer saves (31 Dec 2026)
 
 ### Faster and lighter

@@ -21,6 +21,10 @@ export interface World {
   night: boolean;
   /** A friend says something (a sound; the words are up to the player). */
   speak: (id: string, feeling: 'happy' | 'chat' | 'sleepy') => void;
+  /** Nobody else is talking, so two friends can have a chat in words. */
+  quiet: () => boolean;
+  /** One side of a chat in words. */
+  chatLine: (id: string, withId: string, part: 'opens' | 'answers') => void;
 }
 
 export type ResidentStatus = 'Idle' | 'Walking' | 'Sleeping' | 'Sitting' | 'Chatting';
@@ -29,7 +33,7 @@ type Mode =
   | { kind: 'idle'; until: number }
   | { kind: 'walk'; path: Cell[]; seg: number; restOn?: string; meet?: string; admire?: string }
   /** Two friends side by side, taking turns. Both are in this mode with each other's id. */
-  | { kind: 'chat'; with: string; until: number; turnAt: number; mine: boolean }
+  | { kind: 'chat'; with: string; until: number; turnAt: number; mine: boolean; words: boolean }
   | { kind: 'hop'; from: { x: number; y: number }; uid: string; t: number; dir: 'on' | 'off'; to?: Cell }
   | { kind: 'rest'; uid: string; until: number; type: 'sleep' | 'sit' };
 
@@ -37,6 +41,8 @@ const HOP_SECONDS = 0.35;
 /** How often a friend with nothing to do goes to see someone, or to look at decor they love. */
 const CHAT_CHANCE = 0.2;
 const ADMIRE_CHANCE = 0.16;
+/** In a chat with words: how long the first friend has before the other answers. */
+const CHAT_TURN_MS = 3900;
 const CHAT_WORDS = ['♥', '♪', '…', '!', '✦'];
 /** A squash and stretch when tapped. */
 const BOUNCE_MS = 520;
@@ -189,9 +195,9 @@ export class Resident {
     if (this.mode.kind === 'idle') this.mode = { kind: 'idle', until: Math.max(this.mode.until, until) };
   }
 
-  startChat(withId: string, now: number, until: number, first: boolean): void {
+  startChat(withId: string, now: number, until: number, first: boolean, words: boolean): void {
     this.expectingUntil = 0;
-    this.mode = { kind: 'chat', with: withId, until, turnAt: now + (first ? 150 : 1100), mine: first };
+    this.mode = { kind: 'chat', with: withId, until, turnAt: now + (first ? 150 : words ? CHAT_TURN_MS : 1100), mine: first, words };
   }
 
   react(symbol: string, now: number): void {
@@ -199,6 +205,11 @@ export class Resident {
     this.emoteUntil = now + 1600;
     this.happyUntil = now + 1200;
     if (this.mode.kind === 'idle') this.mode = { kind: 'idle', until: now + 1200 };
+  }
+
+  /** Words are about to appear where the heart is. */
+  clearEmote(): void {
+    this.emote.setVisible(false);
   }
 
   /** Called after the room layout changes. Keeps the resident out of furniture. */
@@ -283,6 +294,15 @@ export class Resident {
         if (!partner || partner.mode.kind !== 'chat' || partner.mode.with !== this.def.id || now >= this.mode.until) {
           this.mode = { kind: 'idle', until: now + randBetween(700, 2200) };
           this.react('♥', now);
+          break;
+        }
+        if (now >= this.mode.turnAt && this.mode.words) {
+          // One says something, the other answers, and that is the chat.
+          this.mode.turnAt = Infinity;
+          this.bounceAt = now;
+          this.happyUntil = now + 1300;
+          world.speak(this.def.id, 'chat');
+          world.chatLine(this.def.id, this.mode.with, this.mode.mine ? 'opens' : 'answers');
           break;
         }
         if (now >= this.mode.turnAt) {
@@ -573,9 +593,10 @@ export class Resident {
     if (this.mode.meet) {
       const friend = world.others(this.def.id).find((r) => r.def.id === (this.mode as { meet?: string }).meet);
       if (friend?.free && Math.abs(friend.cell.col - this.cell.col) + Math.abs(friend.cell.row - this.cell.row) === 1) {
-        const until = now + randBetween(5200, 8000);
-        friend.startChat(this.def.id, now, until, false);
-        this.startChat(friend.def.id, now, until, true);
+        const words = world.quiet();
+        const until = now + (words ? CHAT_TURN_MS * 2 + 400 : randBetween(5200, 8000));
+        friend.startChat(this.def.id, now, until, false, words);
+        this.startChat(friend.def.id, now, until, true, words);
         return;
       }
     }

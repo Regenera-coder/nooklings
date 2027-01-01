@@ -531,6 +531,8 @@ export interface OwnedResident {
   form: Form;
   /** Timestamp (ms) of the last Play. Supplied by the caller; the server will supply it later. */
   lastPlayAt: number;
+  /** When this friend last told a part of their story (missing if never): one part a day. */
+  toldAt?: number;
   /** Plays on the day of lastPlayAt (see dayOf). */
   playsToday: number;
   /** Room this resident lives in. */
@@ -624,6 +626,12 @@ export interface GameState {
   appliedCommandIds: string[];
 }
 
+/** One part of a friend's story, told once the Bond with them is deep enough (chapter 1 at Bond 1, and so on). */
+export interface TaleChapter {
+  title: string;
+  text: string;
+}
+
 export interface Content {
   rooms: Record<string, RoomDef>;
   furniture: Record<string, FurnitureDef>;
@@ -651,6 +659,8 @@ export interface Content {
   research: ResearchRules | null;
   /** null when friends give nothing beyond joining and bonds. */
   friends: FriendRules | null;
+  /** Each friend's story, by chapter. null when the build has no stories. */
+  tales: Record<string, readonly TaleChapter[]> | null;
   /** Nookbook tabs, in order. */
   series: SeriesDef[];
   /** Order in which new residents are housed, and the room shown first. */

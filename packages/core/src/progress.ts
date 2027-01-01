@@ -178,6 +178,52 @@ export function bondProgress(xp: number, content: Content): { level: number; int
   return { level, into: xp - here, span: next === undefined ? null : next - here };
 }
 
+// ---------- stories ----------
+
+/** Chapters are remembered as flags, so saves from before the stories need no change. */
+export function toldFlag(residentId: string, chapter: number): string {
+  return `told:${residentId}:${chapter}`;
+}
+
+export interface TaleStatus {
+  /** Chapters heard so far, in order. */
+  heard: number;
+  total: number;
+  /** The next chapter can be told now. */
+  ready: boolean;
+  /** Bond level that opens the next chapter, or null when the story is complete. */
+  needsBond: number | null;
+  /** The Bond is deep enough, but this friend has already told a part today. */
+  tomorrow: boolean;
+  /** The whole story has been heard: this friend's light is on. */
+  lit: boolean;
+}
+
+/** A friend's story (one part a day, as Bonds deepen), or null if they have none or do not live here yet. */
+export function taleStatus(state: GameState, content: Content, residentId: string, at: number): TaleStatus | null {
+  const tale = content.tales?.[residentId];
+  const owned = state.residents[residentId];
+  if (!tale || !owned) return null;
+  let heard = 0;
+  while (heard < tale.length && state.flags.includes(toldFlag(residentId, heard + 1))) heard++;
+  const lit = heard >= tale.length;
+  const close = !lit && bondLevel(owned.bondXp, content) >= heard + 1;
+  const today = !!owned.toldAt && dayOf(owned.toldAt, content) === dayOf(at, content);
+  return { heard, total: tale.length, ready: close && !today, needsBond: lit ? null : heard + 1, tomorrow: close && today, lit };
+}
+
+/** How many friends' lights are on, out of everyone with a story. */
+export function lights(state: GameState, content: Content): { on: number; total: number; all: boolean } {
+  const ids = Object.keys(content.tales ?? {}).filter((id) => id in content.residents);
+  const on = ids.filter((id) => taleStatus(state, content, id, 0)?.lit).length;
+  return { on, total: ids.length, all: ids.length > 0 && on === ids.length };
+}
+
+/** Friends with something to tell, in the order they joined. */
+export function talesReady(state: GameState, content: Content, at: number): string[] {
+  return state.residentOrder.filter((id) => taleStatus(state, content, id, at)?.ready);
+}
+
 export function playReadyAt(state: GameState, content: Content, residentId: string): number {
   const r = state.residents[residentId];
   return r ? r.lastPlayAt + content.bond.playCooldownMs : Infinity;
@@ -841,7 +887,7 @@ export function arcadeButtonsLeft(state: GameState, content: Content, at: number
 
 // ---------- Ready summary (Home screen) ----------
 
-export type ReadyKind = 'happy' | 'gather' | 'trip' | 'garden' | 'garden_goal' | 'research' | 'baking' | 'tasks' | 'invitations' | 'series' | 'parcels';
+export type ReadyKind = 'happy' | 'gather' | 'trip' | 'garden' | 'garden_goal' | 'research' | 'baking' | 'tasks' | 'invitations' | 'series' | 'tales' | 'parcels';
 
 export interface ReadyItem {
   kind: ReadyKind;
@@ -879,6 +925,7 @@ export function readySummary(state: GameState, content: Content, now: number): R
     const done = x.reward && seriesProgress(state, content, x.id).complete && !state.seriesClaimed.includes(x.id) ? 1 : 0;
     return n + done + seriesMilestones(state, content, x.id).filter((m) => m.claimable).length;
   }, 0));
+  add('tales', talesReady(state, content, now).length);
   add('parcels', Object.values(content.parcels).some((p) => poolCanOpen(state, content, p, 'friend')) ? 1 : 0);
   return out;
 }

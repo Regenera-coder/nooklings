@@ -27,7 +27,7 @@ const good = (res) => res && res.ok && res.type === 'basic' && !res.redirected;
 const goodFile = (res) => good(res) && !(res.headers.get('content-type') ?? '').includes('text/html');
 /** The phone's own storage can refuse to open; the game must carry on from the network then. */
 const openCache = () => caches.open(CACHE).catch(() => null);
-const fingerprinted = (url) => url.pathname.startsWith('/assets/') && (url.searchParams.has('v') || /-[\w-]{8,}\.(js|css)$/.test(url.pathname));
+const fingerprinted = (url) => url.pathname.startsWith('/assets/') && (url.searchParams.has('v') || /-[\w-]{8,}\.(js|css|woff2)$/.test(url.pathname));
 
 self.addEventListener('fetch', (e) => {
   const { request } = e;
@@ -101,7 +101,8 @@ async function keep({ art, code, fetchAll }) {
     const wanted = new Set([...art, ...code, ...needs]);
     for (const req of await cache.keys()) if (fingerprinted(new URL(req.url)) && !wanted.has(req.url)) await cache.delete(req);
 
-    const missing = fetchAll ? [...art] : [];
+    // The lettering comes with the code; the first visit loaded it before this worker was listening.
+    const missing = [...code, ...(fetchAll ? art : [])];
     const next = async () => {
       for (let u = missing.shift(); u; u = missing.shift()) if (!(await fetchInto(u))) return;
     };

@@ -9,20 +9,31 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preload" href="/src/fonts/fredoka.woff2" as="font" type="font/woff2" crossorigin />
     <title>Momolumi: Little Worlds</title>
     <style>
-      /* Opening screen: shown at once, before the game itself has downloaded. */
-      #opening { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
-        background: radial-gradient(ellipse at 50% 38%, #553a5c, #2b2130 72%); color: #fff7ec; font-family: ui-rounded, "Nunito", "Segoe UI", system-ui, sans-serif;
-        transition: opacity .5s ease; }
-      #opening.done { opacity: 0; pointer-events: none; }
-      #opening img { width: min(30vh, 128px); height: auto; border-radius: 22%; box-shadow: 0 6px 22px #0006; }
-      #opening b { font-size: 22px; letter-spacing: .01em; }
-      #opening span { font-size: 13px; color: #e2cfe0; margin-top: -8px; }
-      #opening div { width: 170px; height: 8px; border-radius: 5px; background: #ffffff22; overflow: hidden; }
-      #opening button { width: auto; height: 44px; padding: 0 22px; border-radius: 22px; border: 2px dashed #f2c46b; background: #5e2244; color: #fff4e2; font: inherit; font-weight: 700; }
+      /* Title screen: shown at once, before the game itself has downloaded. Its pictures fade in when they arrive. */
+      #opening { position: fixed; inset: 0; z-index: 90; overflow: hidden; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 9vh;
+        background: radial-gradient(ellipse at 50% 38%, #553a5c, #2b2130 72%); color: #fff7ec; font-family: "Fredoka", ui-rounded, system-ui, sans-serif; text-align: center;
+        transition: opacity .55s ease, transform .55s ease; }
+      #opening.done { opacity: 0; transform: scale(1.06); pointer-events: none; }
+      #opening .op-scene { position: absolute; inset: 0; background-size: cover; background-position: 50% 0; opacity: 0; transition: opacity .8s ease; }
+      #opening .op-scene.shown { opacity: 1; }
+      #opening .op-scene::after { content: ""; position: absolute; inset: 0; background: linear-gradient(#2b1a3a59, #2b1a3a14 45%, #2b1a3a73); }
+      #opening .op-scene.day::before { content: ""; position: absolute; inset: 0; background: var(--tint, #fff); mix-blend-mode: multiply; }
+      #opening .op-name { position: relative; }
+      #opening .op-name b { display: block; font-size: min(19vh, 78px); line-height: 1; font-weight: 700; letter-spacing: -.01em; color: #fff6e6;
+        -webkit-text-stroke: min(2.6vh, 11px) #6b2b50; paint-order: stroke fill; filter: drop-shadow(0 4px 0 #3f1733) drop-shadow(0 8px 14px #0006); }
+      #opening .op-name span { display: inline-block; margin-top: 1.2vh; padding: 3px 16px 4px; border-radius: 99px; background: #6b2b50; color: #ffe3b8; font-size: min(5vh, 17px); font-weight: 500; }
+      #opening .op-friends { position: absolute; left: 0; right: 0; bottom: 3vh; display: flex; justify-content: center; align-items: flex-end; height: 37vh; }
+      #opening .op-load { position: absolute; bottom: 7vh; width: 190px; height: 10px; border-radius: 6px; background: #2b1a3a8c; overflow: hidden; box-shadow: 0 0 0 2px #fff4e233; transition: opacity .3s; }
+      #opening .op-load i { display: block; width: 6%; height: 100%; border-radius: 6px; background: #ffd27a; transition: width .25s ease; }
+      #opening.ready .op-load { opacity: 0; }
+      #opening button { position: relative; margin-top: 4.5vh; min-height: 48px; padding: 0 30px; border-radius: 26px; border: 0; background: #ffd27a; color: #5a2244; font: inherit; font-size: 18px; font-weight: 600; box-shadow: 0 4px 0 #c98a35, 0 8px 18px #0005; }
+      #opening #opening-again { background: #5e2244; color: #fff4e2; box-shadow: 0 4px 0 #2b0f20; }
       #opening button[hidden] { display: none; }
-      #opening i { display: block; width: 6%; height: 100%; border-radius: 5px; background: #f2b5c4; transition: width .25s ease; }
+      #opening p { position: relative; margin: 2vh 0 0; font-size: 14px; }
+      #opening p:empty { display: none; }
     </style>
   </head>
   <body>
@@ -47,8 +58,8 @@
             <span class="res" title="Ribbons"><span class="res-ico" data-icon="ribbon">🎀</span><b id="res-ribbons">0</b></span>
           </div>
           <div id="top-actions">
-            <button id="set-btn" class="pill icon" aria-label="Settings: music, sounds and motion">⚙&#xFE0E;</button>
-            <button id="fs-btn" class="pill icon" aria-label="Full screen">⤢</button>
+            <button id="set-btn" class="pill icon" aria-label="Settings: music, sounds and motion"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></button>
+            <button id="fs-btn" class="pill icon" aria-label="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
           </div>
         </header>
         <div id="stage-wrap">
@@ -58,6 +69,7 @@
             <button id="build-btn" class="home-act"><span class="ha-ico" data-icon="build">⚒</span><span class="ha-lbl">Build</span></button>
           </div>
           <div id="ready" hidden></div>
+          <div id="friend-bar" hidden></div>
           <div id="room-tabs" role="tablist" aria-label="Rooms"></div>
           <section id="page" hidden></section>
           <div id="reveal" hidden></div>
@@ -69,10 +81,13 @@
       <aside id="panel" aria-live="polite" hidden></aside>
     </div>
     <div id="opening" role="status" aria-label="Momolumi is opening">
-      <img src="/icon-192.png" alt="" />
-      <b>Momolumi</b><span>Little Worlds</span>
-      <div><i id="opening-bar"></i></div>
+      <div class="op-scene"></div>
+      <div class="op-friends"></div>
+      <div class="op-name"><b>Momolumi</b><span>Little Worlds</span></div>
+      <button id="opening-start" hidden>Tap to begin</button>
+      <p id="opening-note"></p>
       <button id="opening-again" hidden>Try again</button>
+      <div class="op-load"><i id="opening-bar"></i></div>
     </div>
     <script>
       // If the game's own code cannot be fetched (the connection dropped, or an update is just going live), say so and
@@ -81,13 +96,13 @@
         if (!e.target || e.target.tagName !== 'SCRIPT') return;
         var again = document.getElementById('opening-again');
         if (!again || !again.hidden) return;
-        document.querySelector('#opening span').textContent = 'Could not connect. Trying again…';
+        document.getElementById('opening-note').textContent = 'Could not connect. Trying again…';
         again.hidden = false;
         again.onclick = function () { location.reload(); };
         var tries = 0;
         try { tries = Number(sessionStorage.getItem('momolumi.tries')) || 0; sessionStorage.setItem('momolumi.tries', String(tries + 1)); } catch (err) { tries = 9; }
         if (tries < 5) setTimeout(function () { location.reload(); }, 3000 + tries * 3000);
-        else document.querySelector('#opening span').textContent = 'Could not connect. Check your connection, then try again.';
+        else document.getElementById('opening-note').textContent = 'Could not connect. Check your connection, then try again.';
       }, true);
     </script>
     <div id="rotate">
